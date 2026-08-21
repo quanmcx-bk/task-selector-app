@@ -1,0 +1,3115 @@
+from __future__ import annotations
+
+import hashlib
+import inspect
+import re
+import unicodedata
+from collections import OrderedDict
+from dataclasses import asdict, dataclass
+from datetime import date, timedelta
+from io import BytesIO
+from pathlib import Path
+from typing import Any, Callable, Iterable
+
+import pandas as pd
+import plotly.express as px
+import plotly.graph_objects as go
+import streamlit as st
+from openpyxl import Workbook, load_workbook
+from openpyxl.styles import Alignment, Font, PatternFill
+from openpyxl.utils import column_index_from_string, get_column_letter
+
+
+# ============================================================
+# 1. CẤU HÌNH CHUNG
+# ============================================================
+
+BASE_DIR = Path(__file__).resolve().parent
+DEFAULT_TEMPLATE_PATH = BASE_DIR / "jira_template.xlsx"
+LOGO_PATH = BASE_DIR / "logo-thuong-hieu-karofi.png"
+
+EXPECTED_SHEETS = [
+    "PP",
+    "CC",
+    "EV - S0",
+    "EV - S1",
+    "DV - S2",
+    "DV - S3",
+    "SX - T0",
+    "SX - T1",
+    "SX - SOP",
+]
+
+STAGE_EPIC_LABELS = {
+    "PP": "Giai đoạn PP",
+    "CC": "Giai đoạn CC",
+    "EV - S0": "Giai đoạn EV (S0)",
+    "EV - S1": "Giai đoạn EV (S1)",
+    "DV - S2": "Giai đoạn DV (S2)",
+    "DV - S3": "Giai đoạn DV (S3)",
+    "SX - T0": "Giai đoạn SX (T0)",
+    "SX - T1": "Giai đoạn SX (T1)",
+    "SX - SOP": "Giai đoạn SX (SOP)",
+}
+
+# 17 cột xuất Jira: BẮT BUỘC đúng tên + đúng thứ tự theo template yêu cầu.
+JIRA_COLUMNS = [
+    "Epic Name",
+    "Tên đầu viêc",
+    "Description",
+    "Loại Issue",
+    "Mã DA",
+    "Tên DA",
+    "Trạng thái",
+    "Loại DA",
+    "Project Lead (PM)",
+    "Reporter",
+    "Assignee",
+    "Ưu tiên",
+    "Epic Link",
+    "Start Date",
+    "Due Date (KH)",
+    "Due Date",
+    "Story Point",
+]
+
+# Khai báo mapping thủ công cho sheet đặc biệt khi cần.
+# Giá trị cột có thể là số 1-based hoặc chữ Excel, ví dụ "A", "B", "H".
+SHEET_COLUMN_OVERRIDES: dict[str, dict[str, str | int]] = {
+    # "PP": {
+    #     "group": "A",
+    #     "stt": "B",
+    #     "content": "C",
+    #     "objective": "D",
+    #     "R": "E",
+    #     "A": "F",
+    #     "C": "G",
+    #     "I": "H",
+    # },
+}
+
+HEADER_ALIASES = {
+    "group": {
+        "group",
+        "nhom",
+        "nhom cong viec",
+        "phan nhom",
+        "workstream",
+        "hang muc",
+        "hang muc lon",
+        "chu de",
+        "category",
+        "giai doan",
+    },
+    "stt": {
+        "stt",
+        "so thu tu",
+        "tt",
+        "no",
+        "no.",
+        "number",
+        "id",
+    },
+    "content": {
+        "content",
+        "noi dung",
+        "noi dung cong viec",
+        "cong viec",
+        "ten cong viec",
+        "task",
+        "task name",
+        "action",
+        "action item",
+        "deliverable",
+        "mo ta cong viec",
+        "hoat dong",
+    },
+    "objective": {
+        "objective",
+        "muc tieu",
+        "muc dich",
+        "ket qua mong doi",
+        "ket qua",
+        "outcome",
+        "output",
+        "dau ra",
+        "yeu cau dau ra",
+    },
+    "R": {
+        "r",
+        "responsible",
+        "thuc hien",
+        "nguoi thuc hien",
+        "chu tri",
+        "pic",
+    },
+    "A": {
+        "a",
+        "accountable",
+        "phe duyet",
+        "nguoi phe duyet",
+        "chiu trach nhiem",
+    },
+    "C": {
+        "c",
+        "consulted",
+        "tham van",
+        "tham khao",
+        "phoi hop",
+    },
+    "I": {
+        "i",
+        "informed",
+        "thong bao",
+        "duoc thong bao",
+        "nhan thong tin",
+    },
+    "raci": {
+        "raci",
+        "ma tran raci",
+        "phan cong raci",
+        "responsibility assignment matrix",
+    },
+}
+
+PRIORITY_OPTIONS = ["Highest", "High", "Medium", "Low"]
+STORY_POINT_OPTIONS = [1, 2, 3, 5, 8, 13]
+DEFAULT_TASK_PRIORITY = "Medium"
+DEFAULT_STORY_POINT = 3
+DEFAULT_DURATION_DAYS = 3
+EXPORT_SCOPE_CURRENT = "Chỉ giai đoạn đang xem"
+EXPORT_SCOPE_ALL = "Các task đã tick ở mọi giai đoạn"
+
+SOURCE_BYTES_KEY = "source_file_bytes"
+SOURCE_NAME_KEY = "source_file_name"
+
+
+def _callable_parameters(func: Callable[..., Any]) -> set[str]:
+    try:
+        return set(inspect.signature(func).parameters)
+    except (TypeError, ValueError):
+        return set()
+
+
+# Streamlit mới hỗ trợ key/on_change cho expander. Bản cũ dùng toggle fallback.
+_EXPANDER_PARAMETERS = _callable_parameters(st.expander)
+KEYED_EXPANDER_SUPPORTED = {"key", "on_change"}.issubset(_EXPANDER_PARAMETERS)
+_CONTAINER_PARAMETERS = _callable_parameters(st.container)
+CONTAINER_HEIGHT_SUPPORTED = "height" in _CONTAINER_PARAMETERS
+
+
+def fragment(func: Callable[..., Any]) -> Callable[..., Any]:
+    """Tương thích Streamlit cũ; từ 1.33+ sẽ rerun riêng vùng workflow."""
+    decorator = getattr(st, "fragment", None)
+    return decorator(func) if callable(decorator) else func
+
+
+# ============================================================
+# 2. MODEL DỮ LIỆU
+# ============================================================
+
+
+@dataclass
+class FlatTask:
+    task_id: str
+    sheet: str
+    source_row: int
+    group: str
+    stt: str
+    content: str
+    objective: str
+    R: str
+    A: str
+    C: str
+    I: str
+
+
+@dataclass(frozen=True)
+class ProjectInfo:
+    project_code: str
+    project_name: str
+    project_manager: str
+    reporter: str
+    start_date: date
+    due_date: date
+    project_category: str
+
+
+# ============================================================
+# 3. HÀM TIỆN ÍCH
+# ============================================================
+
+
+def clean_text(value: Any) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, bool):
+        return "X" if value else ""
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, float):
+        if value.is_integer():
+            return str(int(value))
+        return str(value).rstrip("0").rstrip(".")
+
+    text = str(value).replace("\xa0", " ").replace("\r\n", "\n").replace("\r", "\n")
+    lines = [re.sub(r"[ \t]+", " ", line).strip() for line in text.split("\n")]
+    while lines and not lines[0]:
+        lines.pop(0)
+    while lines and not lines[-1]:
+        lines.pop()
+    return "\n".join(lines).strip()
+
+
+def normalize_text(value: Any) -> str:
+    text = clean_text(value).lower()
+    text = unicodedata.normalize("NFD", text)
+    text = "".join(ch for ch in text if unicodedata.category(ch) != "Mn")
+    text = re.sub(r"[^a-z0-9]+", " ", text)
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def single_line(value: Any, fallback: str = "") -> str:
+    text = clean_text(value)
+    text = re.sub(r"\s+", " ", text).strip()
+    return text or fallback
+
+
+def slugify(value: str, default: str = "item") -> str:
+    text = normalize_text(value)
+    text = re.sub(r"[^a-z0-9]+", "-", text).strip("-")
+    return text or default
+
+
+def smart_join(*parts: Any, separator: str = " ") -> str:
+    cleaned = [clean_text(part) for part in parts]
+    return separator.join(part for part in cleaned if part).strip()
+
+
+def make_task_id(stage: str, stt: str, content: str) -> str:
+    """ID nghiệp vụ bắt buộc: độc lập với giai đoạn đang hiển thị."""
+    return f"{clean_text(stage)}||{clean_text(stt)}||{clean_text(content)}"
+
+
+def format_jira_date(value: date) -> str:
+    """Jira/Excel dùng đúng định dạng YYYY-MM-DD."""
+    return value.strftime("%Y-%m-%d")
+
+
+def next_monday_if_weekend(d: date) -> date:
+    """Nếu ngày rơi T7/CN thì đẩy sang Thứ 2 gần nhất; ngày thường giữ nguyên."""
+    if d.weekday() == 5:  # Thứ 7
+        return d + timedelta(days=2)
+    if d.weekday() == 6:  # Chủ nhật
+        return d + timedelta(days=1)
+    return d
+
+
+def add_working_days(start: date, n: int) -> date:
+    """
+    Cộng N ngày công (Thứ 2 -> Thứ 6), tính cả Start nếu Start là ngày làm việc.
+    Nếu Start rơi cuối tuần thì dùng Thứ 2 gần nhất làm ngày công đầu tiên.
+    """
+    try:
+        working_days = max(1, int(n))
+    except (TypeError, ValueError):
+        working_days = 1
+
+    current = next_monday_if_weekend(start)
+    remaining = working_days - 1
+    while remaining > 0:
+        current += timedelta(days=1)
+        if current.weekday() < 5:
+            remaining -= 1
+    return next_monday_if_weekend(current)
+
+
+def due_date_kh_from_due(due: date) -> date:
+    """Due Date KH = Due Date + 2 ngày lịch, cuối tuần thì đẩy sang Thứ 2."""
+    return next_monday_if_weekend(due + timedelta(days=2))
+
+
+def safe_file_name(value: str, fallback: str = "jira_import") -> str:
+    return slugify(value, fallback)[:120]
+
+
+def normalize_sheet_key(value: str) -> str:
+    # "EV-S0", "EV - S0" và "EV  -  S0" đều về cùng một key.
+    return normalize_text(value).upper()
+
+
+def resolve_sheet_names(workbook_sheetnames: Iterable[str]) -> tuple[list[str], list[str]]:
+    actual_map = {normalize_sheet_key(name): name for name in workbook_sheetnames}
+    resolved: list[str] = []
+    missing: list[str] = []
+
+    for expected in EXPECTED_SHEETS:
+        actual = actual_map.get(normalize_sheet_key(expected))
+        if actual:
+            resolved.append(actual)
+        else:
+            missing.append(expected)
+
+    expected_keys = {normalize_sheet_key(item) for item in EXPECTED_SHEETS}
+    resolved.extend(
+        name for name in workbook_sheetnames if normalize_sheet_key(name) not in expected_keys
+    )
+    return resolved, missing
+
+
+def canonical_stage_name(actual_sheet_name: str) -> str:
+    key = normalize_sheet_key(actual_sheet_name)
+    for expected in EXPECTED_SHEETS:
+        if normalize_sheet_key(expected) == key:
+            return expected
+    return clean_text(actual_sheet_name)
+
+
+def excel_column_to_index(value: str | int) -> int:
+    if isinstance(value, int):
+        return value
+    text = clean_text(value)
+    return int(text) if text.isdigit() else column_index_from_string(text.upper())
+
+
+# ============================================================
+# 4. TỰ DÒ HEADER VÀ MAPPING CỘT
+# ============================================================
+
+
+def alias_match_score(field: str, part: str, combined: str) -> int:
+    aliases = HEADER_ALIASES[field]
+    if part in aliases:
+        return 100
+
+    for alias in aliases:
+        # Không dùng contains với alias một ký tự để tránh R/A/C/I khớp nhầm.
+        if len(alias) >= 4 and (alias in part or alias in combined):
+            return max(60, 90 - abs(len(combined) - len(alias)))
+    return 0
+
+
+def detect_field_for_header_parts(parts: list[str]) -> tuple[str | None, int]:
+    normalized_parts = [normalize_text(item) for item in parts if normalize_text(item)]
+    if not normalized_parts:
+        return None, 0
+
+    combined = " ".join(normalized_parts)
+    best_field: str | None = None
+    best_score = 0
+
+    for role in ("R", "A", "C", "I"):
+        for part in normalized_parts:
+            if part in HEADER_ALIASES[role]:
+                score = 130 if part.lower() == role.lower() else 115
+                if score > best_score:
+                    best_field, best_score = role, score
+
+        for part in normalized_parts:
+            score = alias_match_score(role, part, combined)
+            if score > best_score:
+                best_field, best_score = role, score
+
+    for field in ("content", "objective", "group", "stt", "raci"):
+        for part in normalized_parts:
+            score = alias_match_score(field, part, combined)
+            if score > best_score:
+                best_field, best_score = field, score
+
+    return best_field, best_score
+
+
+def header_mapping_score(mapping: dict[str, int], confidences: dict[str, int]) -> int:
+    weights = {
+        "content": 12,
+        "objective": 6,
+        "group": 3,
+        "stt": 4,
+        "R": 4,
+        "A": 4,
+        "C": 4,
+        "I": 4,
+        "raci": 4,
+    }
+    return sum(weights.get(field, 1) + confidences.get(field, 0) // 40 for field in mapping)
+
+
+def find_header_mapping(ws) -> tuple[dict[str, int], int | None, int, str]:
+    max_scan_row = min(ws.max_row, 40)
+    max_scan_col = min(ws.max_column, 80)
+    best: tuple[int, dict[str, int], int, int] | None = None
+
+    for start_row in range(1, max_scan_row + 1):
+        for depth in (1, 2, 3):
+            if start_row + depth - 1 > max_scan_row:
+                continue
+
+            mapping: dict[str, int] = {}
+            confidences: dict[str, int] = {}
+
+            for col in range(1, max_scan_col + 1):
+                parts = [clean_text(ws.cell(start_row + offset, col).value) for offset in range(depth)]
+                field, confidence = detect_field_for_header_parts(parts)
+                if not field:
+                    continue
+                if field not in mapping or confidence > confidences[field]:
+                    mapping[field] = col
+                    confidences[field] = confidence
+
+            score = header_mapping_score(mapping, confidences)
+            supporting_fields = len(set(mapping) - {"content", "raci"})
+            if "content" not in mapping or supporting_fields < 1:
+                continue
+
+            candidate = (score, mapping, start_row, depth)
+            if best is None or candidate[0] > best[0]:
+                best = candidate
+
+    if best:
+        _, mapping, start_row, depth = best
+        return mapping, start_row, depth, "Tự dò tiêu đề"
+
+    return {}, None, 0, "Fallback theo vị trí"
+
+
+def nonempty_columns(ws, sample_limit: int = 200) -> list[int]:
+    result: list[int] = []
+    max_row = min(ws.max_row, sample_limit)
+    for col in range(1, ws.max_column + 1):
+        if any(clean_text(ws.cell(row, col).value) for row in range(1, max_row + 1)):
+            result.append(col)
+    return result
+
+
+def fallback_mapping(ws) -> dict[str, int]:
+    cols = nonempty_columns(ws)
+    if not cols:
+        return {}
+
+    if len(cols) >= 8:
+        return {
+            "group": cols[0],
+            "stt": cols[1],
+            "content": cols[2],
+            "objective": cols[3],
+            "R": cols[-4],
+            "A": cols[-3],
+            "C": cols[-2],
+            "I": cols[-1],
+        }
+    if len(cols) == 7:
+        return {
+            "stt": cols[0],
+            "content": cols[1],
+            "objective": cols[2],
+            "R": cols[3],
+            "A": cols[4],
+            "C": cols[5],
+            "I": cols[6],
+        }
+    if len(cols) == 6:
+        return {
+            "content": cols[0],
+            "objective": cols[1],
+            "R": cols[2],
+            "A": cols[3],
+            "C": cols[4],
+            "I": cols[5],
+        }
+
+    def content_score(col: int) -> tuple[int, int]:
+        values = [
+            clean_text(ws.cell(row, col).value)
+            for row in range(1, min(ws.max_row, 200) + 1)
+        ]
+        return sum(1 for value in values if len(value) >= 12), sum(map(len, values))
+
+    content_col = max(cols, key=content_score)
+    mapping = {"content": content_col}
+    preceding = [col for col in cols if col < content_col]
+    following = [col for col in cols if col > content_col]
+
+    if preceding:
+        mapping["stt"] = preceding[-1]
+    if following:
+        mapping["objective"] = following[0]
+    if len(following) >= 5:
+        mapping.update(
+            {
+                "R": following[-4],
+                "A": following[-3],
+                "C": following[-2],
+                "I": following[-1],
+            }
+        )
+    return mapping
+
+
+def get_sheet_mapping(ws, canonical_sheet: str) -> tuple[dict[str, int], int, dict[str, Any]]:
+    override = SHEET_COLUMN_OVERRIDES.get(canonical_sheet) or SHEET_COLUMN_OVERRIDES.get(ws.title)
+    if override:
+        mapping = {field: excel_column_to_index(col) for field, col in override.items()}
+        return mapping, 1, {
+            "method": "Mapping cấu hình thủ công",
+            "header_row": None,
+            "header_depth": 0,
+        }
+
+    mapping, header_row, header_depth, method = find_header_mapping(ws)
+    if mapping:
+        return mapping, (header_row or 1) + header_depth, {
+            "method": method,
+            "header_row": header_row,
+            "header_depth": header_depth,
+        }
+
+    return fallback_mapping(ws), 1, {
+        "method": method,
+        "header_row": None,
+        "header_depth": 0,
+    }
+
+
+# ============================================================
+# 5. PARSE WORKBOOK
+# ============================================================
+
+
+def get_cell_text(ws, row: int, mapping: dict[str, int], field: str) -> str:
+    col = mapping.get(field)
+    return clean_text(ws.cell(row, col).value) if col else ""
+
+
+def _cell_has_visible_fill(cell) -> bool:
+    fill = cell.fill
+    if not fill or not fill.fill_type:
+        return False
+
+    color = fill.fgColor
+    color_type = getattr(color, "type", None)
+    color_value = getattr(color, color_type, None) if color_type else None
+    if color_type == "rgb":
+        color_value = getattr(color, "rgb", None)
+    return str(color_value) not in {"None", "00000000", "FFFFFFFF", "00FFFFFF"}
+
+
+def row_style_flags(ws, row: int, relevant_columns: Iterable[int]) -> dict[str, bool]:
+    columns = sorted({col for col in relevant_columns if col})
+    cells = [ws.cell(row, col) for col in columns]
+
+    merged_wide = any(
+        merged.min_row <= row <= merged.max_row and merged.max_col > merged.min_col
+        for merged in ws.merged_cells.ranges
+    )
+    return {
+        "bold": any(bool(cell.font and cell.font.bold) for cell in cells),
+        "filled": any(_cell_has_visible_fill(cell) for cell in cells),
+        "merged_wide": merged_wide,
+    }
+
+
+def is_probable_header_row(values: Iterable[str]) -> bool:
+    detected: set[str] = set()
+    for value in values:
+        field, confidence = detect_field_for_header_parts([value])
+        if field and confidence >= 60:
+            detected.add(field)
+    return "content" in detected and len(detected) >= 2
+
+
+def is_numeric_like_stt(value: str) -> bool:
+    return bool(value and re.fullmatch(r"\d+(?:[.\-/]\d+)*[a-zA-Z]?", value.strip()))
+
+
+def looks_like_group_text(value: str) -> bool:
+    text = clean_text(value)
+    normalized = normalize_text(text)
+    if not normalized:
+        return False
+
+    if normalized.startswith(
+        ("nhom ", "hang muc ", "giai doan ", "phase ", "workstream ", "chu de ", "phan ")
+    ):
+        return True
+    if text.endswith(":") and len(text) <= 160:
+        return True
+    return len(text) <= 120 and text.upper() == text and any(ch.isalpha() for ch in text)
+
+
+def is_note_or_total_row(content: str, stt: str, objective: str, raci_values: Iterable[str]) -> bool:
+    normalized = normalize_text(content)
+    return bool(
+        normalized
+        and normalized.startswith(("ghi chu", "note", "luu y", "tong", "tong cong", "total"))
+        and not stt
+        and not objective
+        and not any(clean_text(value) for value in raci_values)
+    )
+
+
+def split_inline_content_objective(content: str, objective: str) -> tuple[str, str]:
+    content = clean_text(content)
+    objective = clean_text(objective)
+    if not content or objective:
+        return content, objective
+
+    marker_pattern = re.compile(
+        r"(?im)^\s*(?:[-*•]\s*)?(?:mục\s*tiêu|mục\s*đích|objective|kết\s*quả\s*mong\s*đợi)\s*[:\-]?\s*"
+    )
+    match = marker_pattern.search(content)
+    if not match:
+        return content, objective
+
+    before = content[: match.start()].strip()
+    after = content[match.end() :].strip()
+    if before and after:
+        before = re.sub(
+            r"(?im)^\s*(?:[-*•]\s*)?(?:nội\s*dung|tên\s*công\s*việc|content)\s*[:\-]?\s*",
+            "",
+            before,
+        ).strip()
+        return before, after
+    return content, objective
+
+
+def parse_combined_raci(value: str) -> dict[str, str]:
+    text = clean_text(value)
+    result = {"R": "", "A": "", "C": "", "I": ""}
+    if not text:
+        return result
+
+    prepared = re.sub(r"(?i)(?<!^)(?<!\n)\b([RACI])\s*[:\-]", r"\n\1:", text)
+    pattern = re.compile(r"(?ims)^\s*([RACI])\s*[:\-]\s*(.*?)(?=^\s*[RACI]\s*[:\-]|\Z)")
+    for role, body in pattern.findall(prepared):
+        result[role.upper()] = clean_text(body).strip(";|, ")
+    return result
+
+
+def parse_sheet(ws, canonical_sheet: str) -> tuple[list[FlatTask], dict[str, Any]]:
+    mapping, data_start_row, base_diagnostics = get_sheet_mapping(ws, canonical_sheet)
+    diagnostics: dict[str, Any] = {
+        **base_diagnostics,
+        "sheet": canonical_sheet,
+        "actual_sheet": ws.title,
+        "mapping": {field: get_column_letter(col) for field, col in mapping.items()},
+        "task_count": 0,
+        "warnings": [],
+    }
+
+    if "content" not in mapping:
+        diagnostics["warnings"].append("Không xác định được cột nội dung công việc.")
+        return [], diagnostics
+
+    relevant_columns = list(mapping.values())
+    current_group = canonical_sheet
+    parsed_rows: list[dict[str, Any]] = []
+
+    for row in range(data_start_row, ws.max_row + 1):
+        if ws.row_dimensions[row].hidden:
+            continue
+
+        raw = {
+            field: get_cell_text(ws, row, mapping, field)
+            for field in ("group", "stt", "content", "objective", "R", "A", "C", "I", "raci")
+        }
+        if not any(raw.values()) or is_probable_header_row(raw.values()):
+            continue
+
+        style = row_style_flags(ws, row, relevant_columns)
+        group_value = raw["group"]
+        stt = raw["stt"]
+        content = raw["content"]
+        objective = raw["objective"]
+        raci = {role: raw[role] for role in ("R", "A", "C", "I")}
+
+        if raw["raci"] and not any(raci.values()):
+            raci = parse_combined_raci(raw["raci"])
+
+        content, objective = split_inline_content_objective(content, objective)
+
+        if group_value:
+            current_group = group_value
+
+        if stt and not content and not is_numeric_like_stt(stt):
+            current_group = stt
+            continue
+
+        if group_value and not content and not objective and not any(raci.values()):
+            continue
+
+        if (
+            content
+            and not stt
+            and not objective
+            and not any(raci.values())
+            and (style["bold"] or style["filled"] or style["merged_wide"] or looks_like_group_text(content))
+        ):
+            current_group = content
+            continue
+
+        if not content and objective and parsed_rows and not stt:
+            parsed_rows[-1]["objective"] = smart_join(
+                parsed_rows[-1]["objective"], objective, separator="\n"
+            )
+            continue
+
+        if (
+            content
+            and not stt
+            and not group_value
+            and not objective
+            and not any(raci.values())
+            and parsed_rows
+            and re.match(r"^\s*[-*•+]", content)
+        ):
+            parsed_rows[-1]["objective"] = smart_join(
+                parsed_rows[-1]["objective"], content, separator="\n"
+            )
+            continue
+
+        if not content or is_note_or_total_row(content, stt, objective, raci.values()):
+            continue
+
+        parsed_rows.append(
+            {
+                "sheet": canonical_sheet,
+                "source_row": row,
+                "group": clean_text(current_group) or canonical_sheet,
+                "stt": clean_text(stt),
+                "content": clean_text(content),
+                "objective": clean_text(objective),
+                "R": clean_text(raci["R"]),
+                "A": clean_text(raci["A"]),
+                "C": clean_text(raci["C"]),
+                "I": clean_text(raci["I"]),
+            }
+        )
+
+    tasks: list[FlatTask] = []
+    seen_ids: set[str] = set()
+    duplicate_count = 0
+
+    for auto_no, item in enumerate(parsed_rows, start=1):
+        item["stt"] = item["stt"] or str(auto_no)
+        item["task_id"] = make_task_id(canonical_sheet, item["stt"], item["content"])
+        if item["task_id"] in seen_ids:
+            duplicate_count += 1
+        seen_ids.add(item["task_id"])
+        tasks.append(FlatTask(**item))
+
+    diagnostics["task_count"] = len(tasks)
+    if not tasks:
+        diagnostics["warnings"].append("Sheet không có task hợp lệ sau khi parse.")
+    if duplicate_count:
+        diagnostics["warnings"].append(
+            f"Có {duplicate_count} task trùng Stage + STT + Nội dung; các dòng trùng dùng chung trạng thái tick."
+        )
+    return tasks, diagnostics
+
+
+@st.cache_data(show_spinner=False)
+def parse_workbook_bytes(file_bytes: bytes) -> dict[str, Any]:
+    workbook = load_workbook(BytesIO(file_bytes), data_only=True, read_only=False)
+    resolved_sheets, missing_sheets = resolve_sheet_names(workbook.sheetnames)
+
+    tasks_by_stage: OrderedDict[str, list[dict[str, Any]]] = OrderedDict()
+    diagnostics: list[dict[str, Any]] = []
+
+    for actual_sheet in resolved_sheets:
+        canonical = canonical_stage_name(actual_sheet)
+        tasks, diag = parse_sheet(workbook[actual_sheet], canonical)
+        tasks_by_stage[canonical] = [asdict(task) for task in tasks]
+        diagnostics.append(diag)
+
+    return {
+        "tasks_by_stage": tasks_by_stage,
+        "diagnostics": diagnostics,
+        "missing_sheets": missing_sheets,
+        "workbook_sheets": workbook.sheetnames,
+    }
+
+
+# ============================================================
+# 6. TẠO DỮ LIỆU JIRA VÀ FILE EXCEL
+# ============================================================
+
+
+def stage_epic_label(stage: str) -> str:
+    return STAGE_EPIC_LABELS.get(stage, f"Giai đoạn {stage}")
+
+
+def make_epic_name(project_code: str, stage: str) -> str:
+    # Giữ signature cũ để không ảnh hưởng nơi gọi khác, nhưng Epic Name theo template
+    # chỉ là tên giai đoạn, ví dụ: "Giai đoạn PP".
+    return stage_epic_label(stage)[:255]
+
+
+def make_epic_description(project: ProjectInfo, stage: str) -> str:
+    """Epic Description = tên giai đoạn — Tên DA."""
+    return f"{stage_epic_label(stage)} — {clean_text(project.project_name)}".strip(" —")
+
+
+def make_task_description(task: dict[str, Any]) -> str:
+    """Description của Task CHỈ lấy cột Mục tiêu; rỗng thì để trống."""
+    return clean_text(task.get("objective"))
+
+
+def first_pic(value: Any, fallback: str) -> str:
+    """Assignee mặc định: lấy phần trước dấu '/' của PIC cột R; rỗng thì dùng PM."""
+    text = clean_text(value)
+    text = re.sub(r"(?i)^\s*(?:R|PIC)\s*[:\-]\s*", "", text)
+    if not text:
+        return clean_text(fallback)
+    first = text.split("/", 1)[0].strip()
+    return first or clean_text(fallback)
+
+
+def empty_jira_row() -> dict[str, Any]:
+    """Luôn tạo đúng 17 cột, không thừa/thiếu."""
+    return {column: "" for column in JIRA_COLUMNS}
+
+
+def build_jira_rows(
+    *,
+    selected_tasks_by_stage: OrderedDict[str, list[dict[str, Any]]],
+    project: ProjectInfo,
+    priority_by_task_id: dict[str, str],
+    story_point_by_task_id: dict[str, int],
+    dates_by_task_id: dict[str, dict[str, date]],
+    reporter_by_task_id: dict[str, str],
+    assignee_by_task_id: dict[str, str],
+) -> list[dict[str, Any]]:
+    """Tạo dữ liệu preview/export đúng schema 17 cột của template Jira."""
+    rows: list[dict[str, Any]] = []
+    pm = clean_text(project.project_manager)
+
+    for stage, stage_tasks in selected_tasks_by_stage.items():
+        if not stage_tasks:
+            continue
+
+        epic_name = make_epic_name(project.project_code, stage)
+
+        # EPIC
+        epic_row = empty_jira_row()
+        epic_row.update(
+            {
+                "Epic Name": epic_name,
+                "Tên đầu viêc": epic_name,
+                "Description": make_epic_description(project, stage),
+                "Loại Issue": "Epic",
+                "Mã DA": clean_text(project.project_code),
+                "Tên DA": clean_text(project.project_name),
+                "Trạng thái": "To Do",
+                "Loại DA": clean_text(project.project_category),
+                "Project Lead (PM)": pm,
+                "Reporter": pm,
+                "Assignee": pm,
+                "Ưu tiên": "Highest",
+                "Epic Link": "",
+                "Start Date": format_jira_date(project.start_date),
+                "Due Date (KH)": format_jira_date(project.due_date),
+                "Due Date": format_jira_date(project.due_date),
+                "Story Point": "",
+            }
+        )
+        rows.append(epic_row)
+
+        # TASK
+        for task in stage_tasks:
+            task_id = clean_text(task.get("task_id"))
+
+            task_priority = priority_by_task_id.get(task_id, DEFAULT_TASK_PRIORITY)
+            if task_priority not in PRIORITY_OPTIONS:
+                task_priority = DEFAULT_TASK_PRIORITY
+
+            try:
+                task_story_point = int(
+                    story_point_by_task_id.get(task_id, DEFAULT_STORY_POINT)
+                )
+            except (TypeError, ValueError):
+                task_story_point = DEFAULT_STORY_POINT
+            if task_story_point not in STORY_POINT_OPTIONS:
+                task_story_point = DEFAULT_STORY_POINT
+
+            task_dates = dates_by_task_id.get(task_id, {})
+            task_start = _coerce_date(task_dates.get("start"), project.start_date)
+            default_due = add_working_days(task_start, DEFAULT_DURATION_DAYS)
+            task_due = _coerce_date(task_dates.get("due"), default_due)
+            task_due_kh = _coerce_date(
+                task_dates.get("due_kh"), due_date_kh_from_due(task_due)
+            )
+
+            default_reporter = clean_text(project.reporter) or pm
+            task_reporter = clean_text(
+                reporter_by_task_id.get(task_id, default_reporter)
+            )
+            task_assignee = clean_text(
+                assignee_by_task_id.get(
+                    task_id, first_pic(task.get("R"), project.project_manager)
+                )
+            )
+
+            task_row = empty_jira_row()
+            task_row.update(
+                {
+                    "Epic Name": "",
+                    "Tên đầu viêc": smart_join(
+                        task.get("content"), project.project_name
+                    ),
+                    "Description": make_task_description(task),
+                    "Loại Issue": "Task",
+                    "Mã DA": clean_text(project.project_code),
+                    "Tên DA": clean_text(project.project_name),
+                    "Trạng thái": "To Do",
+                    "Loại DA": clean_text(project.project_category),
+                    "Project Lead (PM)": pm,
+                    "Reporter": task_reporter,
+                    "Assignee": task_assignee,
+                    "Ưu tiên": task_priority,
+                    "Epic Link": epic_name,
+                    "Start Date": format_jira_date(task_start),
+                    "Due Date (KH)": format_jira_date(task_due_kh),
+                    "Due Date": format_jira_date(task_due),
+                    "Story Point": task_story_point,
+                }
+            )
+            rows.append(task_row)
+
+    return rows
+
+
+def build_preview_dataframe(export_df: pd.DataFrame) -> pd.DataFrame:
+    """Preview PHẢI giống hệt file xuất: đủ 17 cột, đúng thứ tự, đúng dữ liệu."""
+    return export_df.reindex(columns=JIRA_COLUMNS).copy()
+
+
+def build_excel_bytes(dataframe: pd.DataFrame) -> bytes:
+    """Xuất đúng 17 cột Jira, không thêm/bớt/đảo cột."""
+    dataframe = dataframe.reindex(columns=JIRA_COLUMNS).copy()
+
+    workbook = Workbook()
+    worksheet = workbook.active
+    worksheet.title = "Jira Import"
+    worksheet.freeze_panes = "A2"
+    worksheet.sheet_view.showGridLines = False
+
+    header_fill = PatternFill("solid", fgColor="1F4E78")
+    header_font = Font(color="FFFFFF", bold=True)
+    epic_fill = PatternFill("solid", fgColor="D9EAF7")
+    epic_font = Font(bold=True)
+    top_alignment = Alignment(vertical="top")
+    wrap_alignment = Alignment(vertical="top", wrap_text=True)
+
+    for col_idx, column_name in enumerate(JIRA_COLUMNS, start=1):
+        cell = worksheet.cell(row=1, column=col_idx, value=column_name)
+        cell.fill = header_fill
+        cell.font = header_font
+        cell.alignment = Alignment(
+            horizontal="center", vertical="center", wrap_text=True
+        )
+    worksheet.row_dimensions[1].height = 34
+
+    issue_type_index = JIRA_COLUMNS.index("Loại Issue")
+    wrap_columns = {"Tên đầu viêc", "Description"}
+
+    for row_idx, values in enumerate(
+        dataframe.itertuples(index=False, name=None), start=2
+    ):
+        issue_type = _excel_value(values[issue_type_index])
+        for col_idx, raw_value in enumerate(values, start=1):
+            value = _excel_value(raw_value)
+            cell = worksheet.cell(row=row_idx, column=col_idx, value=value)
+
+            # Ép chuỗi bắt đầu bằng '=' thành text, tránh Excel hiểu là công thức.
+            if isinstance(value, str) and value.startswith("="):
+                cell.data_type = "s"
+
+            column_name = JIRA_COLUMNS[col_idx - 1]
+            cell.alignment = (
+                wrap_alignment if column_name in wrap_columns else top_alignment
+            )
+            if issue_type == "Epic":
+                cell.fill = epic_fill
+                cell.font = epic_font
+
+        worksheet.row_dimensions[row_idx].height = 30 if issue_type == "Epic" else 42
+
+    max_row = max(1, len(dataframe) + 1)
+    worksheet.auto_filter.ref = (
+        f"A1:{get_column_letter(len(JIRA_COLUMNS))}{max_row}"
+    )
+
+    width_map = {
+        "Epic Name": 28,
+        "Tên đầu viêc": 56,
+        "Description": 62,
+        "Loại Issue": 12,
+        "Mã DA": 15,
+        "Tên DA": 28,
+        "Trạng thái": 14,
+        "Loại DA": 18,
+        "Project Lead (PM)": 22,
+        "Reporter": 22,
+        "Assignee": 22,
+        "Ưu tiên": 12,
+        "Epic Link": 28,
+        "Start Date": 14,
+        "Due Date (KH)": 16,
+        "Due Date": 14,
+        "Story Point": 12,
+    }
+    for col_idx, column_name in enumerate(JIRA_COLUMNS, start=1):
+        worksheet.column_dimensions[get_column_letter(col_idx)].width = width_map.get(
+            column_name, 18
+        )
+
+    output = BytesIO()
+    workbook.save(output)
+    return output.getvalue()
+
+def _excel_value(value: Any) -> Any:
+    if value is None:
+        return ""
+    try:
+        if pd.isna(value):
+            return ""
+    except (TypeError, ValueError):
+        pass
+    return value
+
+
+
+
+# ============================================================
+# 7. SESSION STATE: FILE, TASK VÀ EXPANDER
+# ============================================================
+
+
+def selection_store_key(file_token: str) -> str:
+    return f"selected_ids::{file_token}"
+
+
+def task_widget_key(file_token: str, task: dict[str, Any]) -> str:
+    # source_row chỉ phân biệt widget; trạng thái nghiệp vụ vẫn theo task_id.
+    raw = f"{task.get('task_id', '')}||{task.get('source_row', '')}".encode(
+        "utf-8", errors="ignore"
+    )
+    return f"task_checkbox::{file_token}::{hashlib.sha1(raw).hexdigest()[:20]}"
+
+
+def get_selected_ids(file_token: str) -> set[str]:
+    value = st.session_state.get(selection_store_key(file_token), set())
+    if isinstance(value, set):
+        return set(value)
+    if isinstance(value, (list, tuple)):
+        return set(value)
+    return set()
+
+
+def initialize_selection(
+    file_token: str,
+    tasks_by_stage: dict[str, list[dict[str, Any]]],
+) -> None:
+    valid_ids = {
+        clean_text(task.get("task_id"))
+        for tasks in tasks_by_stage.values()
+        for task in tasks
+        if clean_text(task.get("task_id"))
+    }
+    selected = get_selected_ids(file_token).intersection(valid_ids)
+    st.session_state[selection_store_key(file_token)] = selected
+
+
+def priority_store_key(file_token: str) -> str:
+    return f"task_priority::{file_token}"
+
+
+def story_point_store_key(file_token: str) -> str:
+    return f"task_story_point::{file_token}"
+
+
+def duration_store_key(file_token: str) -> str:
+    return f"task_duration_days::{file_token}"
+
+
+def dates_store_key(file_token: str) -> str:
+    return f"dates::{file_token}"
+
+
+def reporter_store_key(file_token: str) -> str:
+    return f"task_reporter::{file_token}"
+
+
+def assignee_store_key(file_token: str) -> str:
+    return f"task_assignee::{file_token}"
+
+
+def touched_store_key(file_token: str) -> str:
+    # Theo dõi field đã sửa riêng để đổi sidebar không làm mất chỉnh tay.
+    return f"task_touched_fields::{file_token}"
+
+
+def project_defaults_signature_key(file_token: str) -> str:
+    return f"project_defaults_signature::{file_token}"
+
+
+def get_priority_store(file_token: str) -> dict[str, str]:
+    value = st.session_state.get(priority_store_key(file_token), {})
+    return dict(value) if isinstance(value, dict) else {}
+
+
+def get_story_point_store(file_token: str) -> dict[str, int]:
+    value = st.session_state.get(story_point_store_key(file_token), {})
+    if not isinstance(value, dict):
+        return {}
+
+    result: dict[str, int] = {}
+    for task_id, raw_value in value.items():
+        try:
+            parsed = int(raw_value)
+        except (TypeError, ValueError):
+            parsed = DEFAULT_STORY_POINT
+        result[str(task_id)] = (
+            parsed if parsed in STORY_POINT_OPTIONS else DEFAULT_STORY_POINT
+        )
+    return result
+
+
+def get_duration_store(file_token: str) -> dict[str, int]:
+    value = st.session_state.get(duration_store_key(file_token), {})
+    if not isinstance(value, dict):
+        return {}
+    result: dict[str, int] = {}
+    for task_id, raw_value in value.items():
+        try:
+            parsed = max(1, int(raw_value))
+        except (TypeError, ValueError):
+            parsed = DEFAULT_DURATION_DAYS
+        result[str(task_id)] = parsed
+    return result
+
+
+def get_text_store(file_token: str, store_key: str) -> dict[str, str]:
+    value = st.session_state.get(store_key, {})
+    if not isinstance(value, dict):
+        return {}
+    return {str(task_id): clean_text(text) for task_id, text in value.items()}
+
+
+def get_reporter_store(file_token: str) -> dict[str, str]:
+    return get_text_store(file_token, reporter_store_key(file_token))
+
+
+def get_assignee_store(file_token: str) -> dict[str, str]:
+    return get_text_store(file_token, assignee_store_key(file_token))
+
+
+def _coerce_date(value: Any, fallback: date) -> date:
+    if isinstance(value, date):
+        return value
+    if isinstance(value, str):
+        try:
+            return date.fromisoformat(value[:10])
+        except ValueError:
+            pass
+    return fallback
+
+
+def get_dates_store(file_token: str) -> dict[str, dict[str, date]]:
+    raw_store = st.session_state.get(dates_store_key(file_token), {})
+    if not isinstance(raw_store, dict):
+        return {}
+
+    result: dict[str, dict[str, date]] = {}
+    for task_id, raw_dates in raw_store.items():
+        if not isinstance(raw_dates, dict):
+            continue
+        parsed: dict[str, date] = {}
+        for field in ("start", "due_kh", "due"):
+            value = raw_dates.get(field)
+            if isinstance(value, date):
+                parsed[field] = value
+            elif isinstance(value, str):
+                try:
+                    parsed[field] = date.fromisoformat(value[:10])
+                except ValueError:
+                    pass
+        result[str(task_id)] = parsed
+    return result
+
+
+def get_touched_store(file_token: str) -> dict[str, set[str]]:
+    raw = st.session_state.get(touched_store_key(file_token), {})
+    if not isinstance(raw, dict):
+        return {}
+    result: dict[str, set[str]] = {}
+    for task_id, fields in raw.items():
+        if isinstance(fields, (set, list, tuple)):
+            result[str(task_id)] = {str(field) for field in fields}
+    return result
+
+
+def save_touched_store(file_token: str, store: dict[str, set[str]]) -> None:
+    st.session_state[touched_store_key(file_token)] = {
+        task_id: sorted(fields) for task_id, fields in store.items()
+    }
+
+
+def mark_task_touched(file_token: str, task_id: str, *fields: str) -> None:
+    touched = get_touched_store(file_token)
+    touched.setdefault(task_id, set()).update(fields)
+    save_touched_store(file_token, touched)
+
+
+def initialize_task_settings(
+    file_token: str,
+    tasks_by_stage: dict[str, list[dict[str, Any]]],
+    project: ProjectInfo,
+) -> None:
+    all_tasks = [task for tasks in tasks_by_stage.values() for task in tasks]
+    valid_ids = {
+        clean_text(task.get("task_id"))
+        for task in all_tasks
+        if clean_text(task.get("task_id"))
+    }
+
+    priority_store = {
+        task_id: value
+        for task_id, value in get_priority_store(file_token).items()
+        if task_id in valid_ids and value in PRIORITY_OPTIONS
+    }
+    story_store = {
+        task_id: value
+        for task_id, value in get_story_point_store(file_token).items()
+        if task_id in valid_ids and value in STORY_POINT_OPTIONS
+    }
+    duration_store = {
+        task_id: max(1, int(value))
+        for task_id, value in get_duration_store(file_token).items()
+        if task_id in valid_ids
+    }
+    dates_store = {
+        task_id: values
+        for task_id, values in get_dates_store(file_token).items()
+        if task_id in valid_ids
+    }
+    reporter_store = {
+        task_id: value
+        for task_id, value in get_reporter_store(file_token).items()
+        if task_id in valid_ids
+    }
+    assignee_store = {
+        task_id: value
+        for task_id, value in get_assignee_store(file_token).items()
+        if task_id in valid_ids
+    }
+    touched_store = {
+        task_id: fields
+        for task_id, fields in get_touched_store(file_token).items()
+        if task_id in valid_ids
+    }
+
+    new_signature = (
+        project.start_date.isoformat(),
+        clean_text(project.reporter),
+        clean_text(project.project_manager),
+    )
+    old_signature = st.session_state.get(project_defaults_signature_key(file_token))
+    project_start_changed = bool(
+        old_signature
+        and isinstance(old_signature, (list, tuple))
+        and len(old_signature) >= 1
+        and old_signature[0] != new_signature[0]
+    )
+
+    default_reporter = clean_text(project.reporter) or clean_text(project.project_manager)
+
+    for task in all_tasks:
+        task_id = clean_text(task.get("task_id"))
+        if not task_id:
+            continue
+
+        priority_store.setdefault(task_id, DEFAULT_TASK_PRIORITY)
+        story_store.setdefault(task_id, DEFAULT_STORY_POINT)
+        duration = max(1, int(duration_store.get(task_id, DEFAULT_DURATION_DAYS)))
+        duration_store[task_id] = duration
+
+        touched = touched_store.get(task_id, set())
+        existing_dates = dict(dates_store.get(task_id, {}))
+
+        if not existing_dates:
+            task_start = project.start_date
+            task_due = add_working_days(task_start, duration)
+            dates_store[task_id] = {
+                "start": task_start,
+                "due": task_due,
+                "due_kh": due_date_kh_from_due(task_due),
+            }
+        else:
+            task_start = _coerce_date(existing_dates.get("start"), project.start_date)
+
+            # Start chưa sửa riêng thì tiếp tục bám Start Date dự án.
+            # Chỉ khi Start dự án thật sự đổi mới tính lại Due/Due KH,
+            # nhờ vậy chỉnh tay Due/Due KH không bị mất sau các rerun thông thường.
+            if project_start_changed and "start" not in touched:
+                task_start = project.start_date
+                task_due = add_working_days(task_start, duration)
+                dates_store[task_id] = {
+                    "start": task_start,
+                    "due": task_due,
+                    "due_kh": due_date_kh_from_due(task_due),
+                }
+            else:
+                task_due_default = add_working_days(task_start, duration)
+                task_due = _coerce_date(existing_dates.get("due"), task_due_default)
+                task_due_kh = _coerce_date(
+                    existing_dates.get("due_kh"), due_date_kh_from_due(task_due)
+                )
+                dates_store[task_id] = {
+                    "start": task_start,
+                    "due": task_due,
+                    "due_kh": task_due_kh,
+                }
+
+        if "reporter" not in touched:
+            reporter_store[task_id] = default_reporter
+        else:
+            reporter_store.setdefault(task_id, default_reporter)
+
+        default_assignee = first_pic(task.get("R"), project.project_manager)
+        if "assignee" not in touched:
+            assignee_store[task_id] = default_assignee
+        else:
+            assignee_store.setdefault(task_id, default_assignee)
+
+    st.session_state[priority_store_key(file_token)] = priority_store
+    st.session_state[story_point_store_key(file_token)] = story_store
+    st.session_state[duration_store_key(file_token)] = duration_store
+    st.session_state[dates_store_key(file_token)] = dates_store
+    st.session_state[reporter_store_key(file_token)] = reporter_store
+    st.session_state[assignee_store_key(file_token)] = assignee_store
+    save_touched_store(file_token, touched_store)
+    st.session_state[project_defaults_signature_key(file_token)] = new_signature
+
+
+def task_setting_widget_key(
+    file_token: str,
+    task: dict[str, Any],
+    setting_name: str,
+) -> str:
+    raw = (
+        f"{task.get('task_id', '')}||{task.get('source_row', '')}||{setting_name}"
+    ).encode("utf-8", errors="ignore")
+    digest = hashlib.sha1(raw).hexdigest()[:20]
+    return f"{setting_name}::{file_token}::{digest}"
+
+
+def task_priority_value(file_token: str, task_id: str) -> str:
+    value = get_priority_store(file_token).get(task_id, DEFAULT_TASK_PRIORITY)
+    return value if value in PRIORITY_OPTIONS else DEFAULT_TASK_PRIORITY
+
+
+def task_story_point_value(file_token: str, task_id: str) -> int:
+    value = int(get_story_point_store(file_token).get(task_id, DEFAULT_STORY_POINT))
+    return value if value in STORY_POINT_OPTIONS else DEFAULT_STORY_POINT
+
+
+def task_duration_value(file_token: str, task_id: str) -> int:
+    try:
+        return max(
+            1,
+            int(
+                get_duration_store(file_token).get(
+                    task_id, DEFAULT_DURATION_DAYS
+                )
+            ),
+        )
+    except (TypeError, ValueError):
+        return DEFAULT_DURATION_DAYS
+
+
+def task_reporter_value(
+    file_token: str, task_id: str, project: ProjectInfo
+) -> str:
+    fallback = clean_text(project.reporter) or clean_text(project.project_manager)
+    return clean_text(get_reporter_store(file_token).get(task_id, fallback))
+
+
+def task_assignee_value(
+    file_token: str,
+    task_id: str,
+    task: dict[str, Any],
+    project: ProjectInfo,
+) -> str:
+    fallback = first_pic(task.get("R"), project.project_manager)
+    return clean_text(get_assignee_store(file_token).get(task_id, fallback))
+
+
+def task_dates_value(
+    file_token: str,
+    task_id: str,
+    project: ProjectInfo,
+) -> dict[str, date]:
+    store = get_dates_store(file_token)
+    raw = store.get(task_id, {})
+    duration = task_duration_value(file_token, task_id)
+    task_start = _coerce_date(raw.get("start"), project.start_date)
+    default_due = add_working_days(task_start, duration)
+    task_due = _coerce_date(raw.get("due"), default_due)
+    task_due_kh = _coerce_date(raw.get("due_kh"), due_date_kh_from_due(task_due))
+    return {"start": task_start, "due_kh": task_due_kh, "due": task_due}
+
+
+def sync_task_priority(file_token: str, task_id: str, widget_key: str) -> None:
+    store = get_priority_store(file_token)
+    value = clean_text(st.session_state.get(widget_key))
+    store[task_id] = value if value in PRIORITY_OPTIONS else DEFAULT_TASK_PRIORITY
+    st.session_state[priority_store_key(file_token)] = store
+
+
+def sync_task_story_point(file_token: str, task_id: str, widget_key: str) -> None:
+    store = get_story_point_store(file_token)
+    try:
+        value = int(st.session_state.get(widget_key, DEFAULT_STORY_POINT))
+    except (TypeError, ValueError):
+        value = DEFAULT_STORY_POINT
+    store[task_id] = value if value in STORY_POINT_OPTIONS else DEFAULT_STORY_POINT
+    st.session_state[story_point_store_key(file_token)] = store
+
+
+def _recalculate_task_dates(
+    file_token: str,
+    task_id: str,
+    *,
+    start_value: date | None = None,
+    duration_value: int | None = None,
+) -> dict[str, date]:
+    dates_store = get_dates_store(file_token)
+    duration_store = get_duration_store(file_token)
+    current = dict(dates_store.get(task_id, {}))
+
+    task_start = start_value or _coerce_date(current.get("start"), date.today())
+    duration = duration_value or max(
+        1, int(duration_store.get(task_id, DEFAULT_DURATION_DAYS))
+    )
+    task_due = add_working_days(task_start, duration)
+    task_due_kh = due_date_kh_from_due(task_due)
+
+    duration_store[task_id] = duration
+    dates_store[task_id] = {
+        "start": task_start,
+        "due": task_due,
+        "due_kh": task_due_kh,
+    }
+    st.session_state[duration_store_key(file_token)] = duration_store
+    st.session_state[dates_store_key(file_token)] = dates_store
+    return dates_store[task_id]
+
+
+def sync_task_start_and_recalculate(
+    file_token: str,
+    task_id: str,
+    start_widget_key: str,
+    due_kh_widget_key: str,
+    due_widget_key: str,
+) -> None:
+    start_value = st.session_state.get(start_widget_key)
+    if not isinstance(start_value, date):
+        return
+    calculated = _recalculate_task_dates(
+        file_token, task_id, start_value=start_value
+    )
+    mark_task_touched(file_token, task_id, "start")
+    if due_kh_widget_key in st.session_state:
+        st.session_state[due_kh_widget_key] = calculated["due_kh"]
+    if due_widget_key in st.session_state:
+        st.session_state[due_widget_key] = calculated["due"]
+
+
+def sync_task_duration_and_recalculate(
+    file_token: str,
+    task_id: str,
+    duration_widget_key: str,
+    start_widget_key: str,
+    due_kh_widget_key: str,
+    due_widget_key: str,
+) -> None:
+    try:
+        duration = max(1, int(st.session_state.get(duration_widget_key, DEFAULT_DURATION_DAYS)))
+    except (TypeError, ValueError):
+        duration = DEFAULT_DURATION_DAYS
+
+    current_dates = get_dates_store(file_token).get(task_id, {})
+    start_value = st.session_state.get(start_widget_key)
+    if not isinstance(start_value, date):
+        start_value = _coerce_date(current_dates.get("start"), date.today())
+
+    calculated = _recalculate_task_dates(
+        file_token,
+        task_id,
+        start_value=start_value,
+        duration_value=duration,
+    )
+    if due_kh_widget_key in st.session_state:
+        st.session_state[due_kh_widget_key] = calculated["due_kh"]
+    if due_widget_key in st.session_state:
+        st.session_state[due_widget_key] = calculated["due"]
+
+
+def sync_task_manual_date(
+    file_token: str,
+    task_id: str,
+    field: str,
+    widget_key: str,
+) -> None:
+    if field not in {"due_kh", "due"}:
+        return
+    value = st.session_state.get(widget_key)
+    if not isinstance(value, date):
+        return
+    store = get_dates_store(file_token)
+    task_dates = dict(store.get(task_id, {}))
+    task_dates[field] = value
+    store[task_id] = task_dates
+    st.session_state[dates_store_key(file_token)] = store
+
+
+def sync_task_text(
+    file_token: str,
+    task_id: str,
+    field: str,
+    widget_key: str,
+) -> None:
+    value = clean_text(st.session_state.get(widget_key))
+    if field == "reporter":
+        store = get_reporter_store(file_token)
+        store[task_id] = value
+        st.session_state[reporter_store_key(file_token)] = store
+        mark_task_touched(file_token, task_id, "reporter")
+    elif field == "assignee":
+        store = get_assignee_store(file_token)
+        store[task_id] = value
+        st.session_state[assignee_store_key(file_token)] = store
+        mark_task_touched(file_token, task_id, "assignee")
+
+
+def bulk_feedback_key(file_token: str, stage: str) -> str:
+    return f"bulk_feedback::{file_token}::{slugify(stage)}"
+
+
+def assign_start_duration_to_selected_stage(
+    file_token: str,
+    stage: str,
+    stage_tasks: list[dict[str, Any]],
+    start_key: str,
+    duration_key: str,
+) -> None:
+    selected = get_selected_ids(file_token)
+    chosen = [
+        task
+        for task in stage_tasks
+        if clean_text(task.get("task_id")) in selected
+    ]
+    if not chosen:
+        st.session_state[bulk_feedback_key(file_token, stage)] = (
+            "Chưa có task nào được tick trong giai đoạn này."
+        )
+        return
+
+    start_value = st.session_state.get(start_key)
+    try:
+        duration = max(1, int(st.session_state.get(duration_key, DEFAULT_DURATION_DAYS)))
+    except (TypeError, ValueError):
+        duration = DEFAULT_DURATION_DAYS
+    if not isinstance(start_value, date):
+        st.session_state[bulk_feedback_key(file_token, stage)] = "Start Date không hợp lệ."
+        return
+
+    updated = 0
+    for task in chosen:
+        task_id = clean_text(task.get("task_id"))
+        if not task_id:
+            continue
+        calculated = _recalculate_task_dates(
+            file_token,
+            task_id,
+            start_value=start_value,
+            duration_value=duration,
+        )
+        mark_task_touched(file_token, task_id, "start")
+        updated += 1
+
+        widget_values = {
+            "start_date_widget": calculated["start"],
+            "duration_widget": duration,
+            "due_kh_date_widget": calculated["due_kh"],
+            "due_date_widget": calculated["due"],
+        }
+        for setting_name, value in widget_values.items():
+            widget_key = task_setting_widget_key(
+                file_token, task, setting_name
+            )
+            if widget_key in st.session_state:
+                st.session_state[widget_key] = value
+
+    st.session_state[bulk_feedback_key(file_token, stage)] = (
+        f"Đã gán Start Date + {duration} ngày công và tự tính Due Date/Due Date KH cho {updated} task."
+    )
+
+
+def assign_story_point_to_selected_stage(
+    file_token: str,
+    stage: str,
+    stage_tasks: list[dict[str, Any]],
+    bulk_widget_key: str,
+) -> None:
+    selected = get_selected_ids(file_token)
+    try:
+        story_point = int(st.session_state.get(bulk_widget_key, DEFAULT_STORY_POINT))
+    except (TypeError, ValueError):
+        story_point = DEFAULT_STORY_POINT
+    if story_point not in STORY_POINT_OPTIONS:
+        story_point = DEFAULT_STORY_POINT
+
+    store = get_story_point_store(file_token)
+    updated = 0
+    for task in stage_tasks:
+        task_id = clean_text(task.get("task_id"))
+        if task_id not in selected:
+            continue
+        store[task_id] = story_point
+        updated += 1
+        widget_key = task_setting_widget_key(
+            file_token, task, "story_point_widget"
+        )
+        if widget_key in st.session_state:
+            st.session_state[widget_key] = story_point
+
+    st.session_state[story_point_store_key(file_token)] = store
+    st.session_state[bulk_feedback_key(file_token, stage)] = (
+        f"Đã gán SP = {story_point} cho {updated} task."
+        if updated
+        else "Chưa có task nào được tick trong giai đoạn này."
+    )
+
+
+def assign_priority_to_selected_stage(
+    file_token: str,
+    stage: str,
+    stage_tasks: list[dict[str, Any]],
+    bulk_widget_key: str,
+) -> None:
+    selected = get_selected_ids(file_token)
+    priority = clean_text(st.session_state.get(bulk_widget_key))
+    if priority not in PRIORITY_OPTIONS:
+        priority = DEFAULT_TASK_PRIORITY
+
+    store = get_priority_store(file_token)
+    updated = 0
+    for task in stage_tasks:
+        task_id = clean_text(task.get("task_id"))
+        if task_id not in selected:
+            continue
+        store[task_id] = priority
+        updated += 1
+        widget_key = task_setting_widget_key(file_token, task, "priority_widget")
+        if widget_key in st.session_state:
+            st.session_state[widget_key] = priority
+
+    st.session_state[priority_store_key(file_token)] = store
+    st.session_state[bulk_feedback_key(file_token, stage)] = (
+        f"Đã gán Priority = {priority} cho {updated} task."
+        if updated
+        else "Chưa có task nào được tick trong giai đoạn này."
+    )
+
+
+def assign_people_to_selected_stage(
+    file_token: str,
+    stage: str,
+    stage_tasks: list[dict[str, Any]],
+    reporter_key: str,
+    assignee_key: str,
+) -> None:
+    selected = get_selected_ids(file_token)
+    reporter = clean_text(st.session_state.get(reporter_key))
+    assignee = clean_text(st.session_state.get(assignee_key))
+
+    reporter_store = get_reporter_store(file_token)
+    assignee_store = get_assignee_store(file_token)
+    updated = 0
+
+    for task in stage_tasks:
+        task_id = clean_text(task.get("task_id"))
+        if task_id not in selected:
+            continue
+        reporter_store[task_id] = reporter
+        assignee_store[task_id] = assignee
+        mark_task_touched(file_token, task_id, "reporter", "assignee")
+        updated += 1
+
+        for setting_name, value in (
+            ("reporter_widget", reporter),
+            ("assignee_widget", assignee),
+        ):
+            widget_key = task_setting_widget_key(file_token, task, setting_name)
+            if widget_key in st.session_state:
+                st.session_state[widget_key] = value
+
+    st.session_state[reporter_store_key(file_token)] = reporter_store
+    st.session_state[assignee_store_key(file_token)] = assignee_store
+    st.session_state[bulk_feedback_key(file_token, stage)] = (
+        f"Đã gán Reporter/Assignee cho {updated} task."
+        if updated
+        else "Chưa có task nào được tick trong giai đoạn này."
+    )
+
+
+def sync_task_selection(file_token: str, task_id: str, widget_key: str) -> None:
+    """Checkbox chỉ thay đổi đúng task_id trong kho selected_ids."""
+    selected = get_selected_ids(file_token)
+    if bool(st.session_state.get(widget_key, False)):
+        selected.add(task_id)
+    else:
+        selected.discard(task_id)
+    st.session_state[selection_store_key(file_token)] = selected
+
+
+def set_stage_selection(
+    file_token: str,
+    stage_tasks: list[dict[str, Any]],
+    selected_value: bool,
+) -> None:
+    """Chỉ chọn/bỏ chọn task thuộc giai đoạn đang xem."""
+    selected = get_selected_ids(file_token)
+    stage_ids = {
+        clean_text(task.get("task_id")) for task in stage_tasks
+    }
+
+    if selected_value:
+        selected.update(stage_ids)
+    else:
+        selected.difference_update(stage_ids)
+    st.session_state[selection_store_key(file_token)] = selected
+
+    for task in stage_tasks:
+        widget_key = task_widget_key(file_token, task)
+        if widget_key in st.session_state:
+            st.session_state[widget_key] = selected_value
+
+
+def selected_tasks_for_stage(
+    file_token: str,
+    tasks: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    selected = get_selected_ids(file_token)
+    return [
+        task
+        for task in tasks
+        if clean_text(task.get("task_id")) in selected
+    ]
+
+
+def collect_selected_tasks_for_export(
+    *,
+    file_token: str,
+    tasks_by_stage: dict[str, list[dict[str, Any]]],
+    selected_stage: str,
+    export_scope: str,
+) -> OrderedDict[str, list[dict[str, Any]]]:
+    result: OrderedDict[str, list[dict[str, Any]]] = OrderedDict()
+    stages = (
+        [selected_stage]
+        if export_scope == EXPORT_SCOPE_CURRENT
+        else list(tasks_by_stage)
+    )
+
+    for stage in stages:
+        chosen = selected_tasks_for_stage(
+            file_token, tasks_by_stage.get(stage, [])
+        )
+        if chosen:
+            result[stage] = chosen
+    return result
+
+
+def expander_store_key(file_token: str) -> str:
+    return f"expander_open_store::{file_token}"
+
+
+def expander_group_id(stage: str, group_name: str) -> str:
+    return f"{clean_text(stage)}||{clean_text(group_name)}"
+
+
+def expander_widget_key(file_token: str, stage: str, group_name: str) -> str:
+    raw = expander_group_id(stage, group_name).encode("utf-8", errors="ignore")
+    group_hash = hashlib.sha1(raw).hexdigest()[:16]
+    return f"exp_{file_token}_{slugify(stage)}_{group_hash}"
+
+
+def get_expander_store(file_token: str) -> dict[str, bool]:
+    value = st.session_state.get(expander_store_key(file_token), {})
+    return dict(value) if isinstance(value, dict) else {}
+
+
+def sync_expander_state(
+    file_token: str,
+    group_id: str,
+    widget_key: str,
+) -> None:
+    store = get_expander_store(file_token)
+    store[group_id] = bool(st.session_state.get(widget_key, False))
+    st.session_state[expander_store_key(file_token)] = store
+
+
+def render_stateful_expander(
+    *,
+    file_token: str,
+    stage: str,
+    group_name: str,
+    label: str,
+    default_open: bool,
+    force_open: bool,
+    body: Callable[[], None],
+) -> None:
+    """Expander/toggle có key ổn định nên thao tác task không làm đóng nhóm."""
+    group_id = expander_group_id(stage, group_name)
+    widget_key = expander_widget_key(file_token, stage, group_name)
+    store = get_expander_store(file_token)
+    desired_open = bool(store.get(group_id, default_open))
+
+    if force_open:
+        desired_open = True
+        store[group_id] = True
+        st.session_state[expander_store_key(file_token)] = store
+        st.session_state[widget_key] = True
+
+    if KEYED_EXPANDER_SUPPORTED:
+        expander_kwargs: dict[str, Any] = {
+            "key": widget_key,
+            "on_change": sync_expander_state,
+            "args": (file_token, group_id, widget_key),
+        }
+        if widget_key not in st.session_state:
+            expander_kwargs["expanded"] = desired_open
+
+        with st.expander(label, **expander_kwargs):
+            body()
+        return
+
+    # Streamlit không hỗ trợ key cho st.expander: toggle + container giữ state chắc chắn.
+    if widget_key not in st.session_state:
+        st.session_state[widget_key] = desired_open
+    toggle = getattr(st, "toggle", st.checkbox)
+    is_open = toggle(
+        label,
+        key=widget_key,
+        on_change=sync_expander_state,
+        args=(file_token, group_id, widget_key),
+    )
+    if is_open:
+        with st.container(border=True):
+            body()
+
+
+# ============================================================
+# 8. UI HELPERS + GANTT
+# ============================================================
+
+
+def inject_custom_css() -> None:
+    """Áp dụng accent Karofi cho UI, không thay đổi logic widget/nghiệp vụ."""
+    st.markdown(
+        """
+        <style>
+        :root {
+            --karofi-cyan: #00AEEF;
+            --karofi-cyan-hover: #0095D0;
+            --karofi-cyan-soft: #E6F7FD;
+            --karofi-border: #D9E1E5;
+            --karofi-text: #1A1A1A;
+        }
+
+        /* ===== Layout hiện tại: giữ nguyên kích thước/bố cục ===== */
+        .block-container {
+            max-width: 1520px;
+            padding-top: 1.2rem;
+            padding-bottom: 3rem;
+        }
+        [data-testid="stSidebar"] {
+            border-right: 1px solid var(--karofi-border);
+        }
+        [data-testid="stSidebar"] .block-container {
+            padding-top: 1.1rem;
+        }
+
+        /* ===== Button: primary + secondary + download ===== */
+        div[data-testid="stButton"] > button,
+        div[data-testid="stDownloadButton"] > button,
+        button[data-testid="stBaseButton-primary"],
+        button[data-testid="stBaseButton-secondary"] {
+            min-height: 2.5rem;
+            background: var(--karofi-cyan) !important;
+            border: 1px solid var(--karofi-cyan) !important;
+            color: #FFFFFF !important;
+            border-radius: 0.55rem !important;
+            transition: background-color 0.16s ease, border-color 0.16s ease,
+                        box-shadow 0.16s ease, transform 0.16s ease;
+        }
+        div[data-testid="stButton"] > button *,
+        div[data-testid="stDownloadButton"] > button *,
+        button[data-testid="stBaseButton-primary"] *,
+        button[data-testid="stBaseButton-secondary"] * {
+            color: #FFFFFF !important;
+        }
+        div[data-testid="stButton"] > button:not(:disabled):hover,
+        div[data-testid="stDownloadButton"] > button:not(:disabled):hover,
+        button[data-testid="stBaseButton-primary"]:not(:disabled):hover,
+        button[data-testid="stBaseButton-secondary"]:not(:disabled):hover {
+            background: var(--karofi-cyan-hover) !important;
+            border-color: var(--karofi-cyan-hover) !important;
+            box-shadow: 0 3px 10px rgba(0, 149, 208, 0.22);
+        }
+        div[data-testid="stButton"] > button:focus-visible,
+        div[data-testid="stDownloadButton"] > button:focus-visible,
+        button[data-testid="stBaseButton-primary"]:focus-visible,
+        button[data-testid="stBaseButton-secondary"]:focus-visible {
+            outline: none !important;
+            box-shadow: 0 0 0 3px rgba(0, 174, 239, 0.22) !important;
+        }
+        div[data-testid="stButton"] > button:disabled,
+        button[data-testid="stBaseButton-primary"]:disabled,
+        button[data-testid="stBaseButton-secondary"]:disabled {
+            opacity: 0.52;
+            cursor: not-allowed;
+        }
+
+        /* Nút xuất Excel: vẫn cùng màu thương hiệu nhưng nổi hơn */
+        div[data-testid="stDownloadButton"] > button {
+            width: 100%;
+            min-height: 3rem;
+            font-weight: 750 !important;
+            letter-spacing: 0.01em;
+            box-shadow: 0 4px 14px rgba(0, 174, 239, 0.24);
+        }
+
+        /* ===== Text/number/date/select/textarea ===== */
+        div[data-baseweb="input"],
+        div[data-baseweb="select"] > div,
+        [data-testid="stTextArea"] textarea {
+            border-color: var(--karofi-border) !important;
+            border-radius: 0.5rem !important;
+            box-shadow: none !important;
+            transition: border-color 0.14s ease, box-shadow 0.14s ease,
+                        background-color 0.14s ease;
+        }
+        div[data-baseweb="input"]:hover,
+        div[data-baseweb="select"] > div:hover,
+        [data-testid="stTextArea"] textarea:hover {
+            border-color: var(--karofi-cyan) !important;
+            box-shadow: 0 0 0 1px var(--karofi-cyan) !important;
+        }
+        div[data-baseweb="input"]:focus-within,
+        div[data-baseweb="select"] > div:focus-within,
+        [data-testid="stDateInput"] div[data-baseweb="input"]:focus-within,
+        [data-testid="stNumberInput"] div[data-baseweb="input"]:focus-within,
+        [data-testid="stTextInput"] div[data-baseweb="input"]:focus-within,
+        [data-testid="stTextArea"] textarea:focus {
+            border-color: var(--karofi-cyan) !important;
+            box-shadow: 0 0 0 1px var(--karofi-cyan) !important;
+            background: #FFFFFF !important;
+            outline: none !important;
+        }
+        input:focus-visible,
+        textarea:focus-visible {
+            outline: none !important;
+        }
+
+        /* Focus nhẹ cho radio/checkbox; màu chọn chính lấy từ primaryColor */
+        [data-testid="stCheckbox"] label:hover,
+        [data-testid="stRadio"] label:hover {
+            color: var(--karofi-cyan-hover);
+        }
+        [data-testid="stCheckbox"] label:has(input:focus-visible),
+        [data-testid="stRadio"] label:has(input:focus-visible) {
+            outline: 2px solid var(--karofi-cyan);
+            outline-offset: 2px;
+            border-radius: 0.4rem;
+            background: var(--karofi-cyan-soft);
+        }
+
+        /* ===== Expander / tabs / divider / link: accent vừa phải ===== */
+        [data-testid="stExpander"] {
+            border: 1px solid rgba(49, 51, 63, 0.16);
+            border-radius: 0.5rem;
+            box-shadow: none;
+            overflow: hidden;
+        }
+        [data-testid="stExpander"] details summary p {
+            font-weight: 600;
+        }
+        [data-testid="stExpander"] details > summary:hover {
+            background: var(--karofi-cyan-soft);
+        }
+        [data-testid="stExpander"] details > summary:hover p,
+        [data-testid="stExpander"] details > summary:hover svg {
+            color: var(--karofi-cyan-hover) !important;
+            fill: var(--karofi-cyan-hover) !important;
+        }
+
+        button[data-baseweb="tab"][aria-selected="true"] {
+            color: var(--karofi-cyan-hover) !important;
+            font-weight: 650;
+        }
+        div[data-baseweb="tab-highlight"] {
+            background-color: var(--karofi-cyan) !important;
+        }
+
+        hr {
+            margin-top: 0.55rem;
+            margin-bottom: 0.55rem;
+            border: 0;
+            border-top: 1px solid rgba(0, 174, 239, 0.34);
+        }
+        .stMarkdown a,
+        [data-testid="stCaptionContainer"] a {
+            color: var(--karofi-cyan-hover) !important;
+        }
+        .karofi-selection-count {
+            color: var(--karofi-cyan-hover);
+            font-weight: 650;
+        }
+
+        [data-testid="stMetricValue"] {
+            font-weight: 650;
+        }
+        .stCaption {
+            line-height: 1.35;
+        }
+        </style>
+        """,
+        unsafe_allow_html=True,
+    )
+
+
+def load_source_file() -> tuple[bytes | None, str]:
+    uploaded_file = st.sidebar.file_uploader(
+        "File WBS Excel",
+        type=["xlsx"],
+        key="source_file_uploader",
+        help="File đã nạp được giữ trong session khi bạn tick/chỉnh task.",
+    )
+
+    if uploaded_file is not None:
+        file_bytes = uploaded_file.getvalue()
+        if file_bytes:
+            st.session_state[SOURCE_BYTES_KEY] = file_bytes
+            st.session_state[SOURCE_NAME_KEY] = uploaded_file.name
+            return file_bytes, uploaded_file.name
+
+    stored_bytes = st.session_state.get(SOURCE_BYTES_KEY)
+    stored_name = clean_text(st.session_state.get(SOURCE_NAME_KEY))
+    if isinstance(stored_bytes, bytes) and stored_bytes:
+        return stored_bytes, stored_name or "workbook.xlsx"
+
+    if DEFAULT_TEMPLATE_PATH.exists():
+        file_bytes = DEFAULT_TEMPLATE_PATH.read_bytes()
+        st.session_state[SOURCE_BYTES_KEY] = file_bytes
+        st.session_state[SOURCE_NAME_KEY] = DEFAULT_TEMPLATE_PATH.name
+        return file_bytes, DEFAULT_TEMPLATE_PATH.name
+
+    return None, ""
+
+
+def render_brand_header() -> None:
+    logo_col, title_col = st.columns(
+        [1.35, 6.65], gap="medium", vertical_alignment="center"
+    )
+
+    logo_loaded = False
+    if LOGO_PATH.exists():
+        try:
+            logo_col.image(str(LOGO_PATH), width=180)
+            logo_loaded = True
+        except Exception:
+            logo_loaded = False
+
+    if not logo_loaded:
+        logo_col.markdown("**KAROFI**")
+
+    with title_col:
+        st.markdown("## Công cụ chọn task R&D")
+        st.caption(
+            "Chọn task theo giai đoạn, chỉnh tiến độ/người phụ trách/Priority/SP và xuất Excel import Jira."
+        )
+
+
+def render_sidebar() -> tuple[bytes | None, str, ProjectInfo]:
+    st.sidebar.markdown("### Nguồn dữ liệu")
+    file_bytes, source_name = load_source_file()
+    if source_name:
+        st.sidebar.caption(f"Đang dùng: {source_name}")
+
+    st.sidebar.divider()
+    st.sidebar.markdown("### Thông tin dự án")
+
+    project_code = st.sidebar.text_input(
+        "Mã DA", key="project_code", placeholder="Ví dụ: SPM26073"
+    )
+    project_name = st.sidebar.text_input(
+        "Tên DA", key="project_name", placeholder="Ví dụ: Cụm nóng lạnh M26"
+    )
+    project_manager = st.sidebar.text_input(
+        "PM",
+        key="project_manager",
+        placeholder="Jira username / email / account ID",
+    )
+    reporter = st.sidebar.text_input(
+        "Reporter",
+        key="reporter",
+        placeholder="Để trống sẽ dùng PM",
+    )
+
+    date_col_1, date_col_2 = st.sidebar.columns(2)
+    start_date = date_col_1.date_input(
+        "Start Date", value=date.today(), key="project_start_date"
+    )
+    due_date = date_col_2.date_input(
+        "Due Date", value=date.today() + timedelta(days=30), key="project_due_date"
+    )
+
+    project_category = st.sidebar.text_input(
+        "Loại DA", key="project_category", placeholder="Ví dụ: NPD / Cải tiến / Khuôn"
+    )
+
+    project = ProjectInfo(
+        project_code=project_code,
+        project_name=project_name,
+        project_manager=project_manager,
+        reporter=reporter,
+        start_date=start_date,
+        due_date=due_date,
+        project_category=project_category,
+    )
+    return file_bytes, source_name, project
+
+
+def group_tasks(tasks: list[dict[str, Any]]) -> OrderedDict[str, list[dict[str, Any]]]:
+    grouped: OrderedDict[str, list[dict[str, Any]]] = OrderedDict()
+    for task in tasks:
+        group_name = clean_text(task.get("group")) or "Khác"
+        grouped.setdefault(group_name, []).append(task)
+    return grouped
+
+
+def task_matches_search(task: dict[str, Any], search_norm: str) -> bool:
+    if not search_norm:
+        return True
+    haystack = normalize_text(
+        " ".join(
+            [
+                clean_text(task.get("group")),
+                clean_text(task.get("stt")),
+                clean_text(task.get("content")),
+                clean_text(task.get("objective")),
+                clean_text(task.get("R")),
+            ]
+        )
+    )
+    return search_norm in haystack
+
+
+def truncate_text(value: Any, limit: int = 58) -> str:
+    text = single_line(value, "(Không có nội dung)")
+    return text if len(text) <= limit else text[: limit - 1].rstrip() + "…"
+
+
+def render_task_row(
+    file_token: str,
+    task: dict[str, Any],
+    project: ProjectInfo,
+) -> None:
+    task_id = clean_text(task.get("task_id"))
+    checkbox_key = task_widget_key(file_token, task)
+    selected = task_id in get_selected_ids(file_token)
+
+    if bool(st.session_state.get(checkbox_key, selected)) != selected:
+        st.session_state[checkbox_key] = selected
+    elif checkbox_key not in st.session_state:
+        st.session_state[checkbox_key] = selected
+
+    priority_key = task_setting_widget_key(file_token, task, "priority_widget")
+    story_key = task_setting_widget_key(file_token, task, "story_point_widget")
+    duration_key = task_setting_widget_key(file_token, task, "duration_widget")
+    reporter_key = task_setting_widget_key(file_token, task, "reporter_widget")
+    assignee_key = task_setting_widget_key(file_token, task, "assignee_widget")
+    start_key = task_setting_widget_key(file_token, task, "start_date_widget")
+    due_kh_key = task_setting_widget_key(file_token, task, "due_kh_date_widget")
+    due_key = task_setting_widget_key(file_token, task, "due_date_widget")
+
+    task_dates = task_dates_value(file_token, task_id, project)
+
+    # Luôn dựng widget từ kho state theo task_id để đổi stage/rerun không mất dữ liệu.
+    st.session_state[priority_key] = task_priority_value(file_token, task_id)
+    st.session_state[story_key] = task_story_point_value(file_token, task_id)
+    st.session_state[duration_key] = task_duration_value(file_token, task_id)
+    st.session_state[reporter_key] = task_reporter_value(file_token, task_id, project)
+    st.session_state[assignee_key] = task_assignee_value(
+        file_token, task_id, task, project
+    )
+    st.session_state[start_key] = task_dates["start"]
+    st.session_state[due_kh_key] = task_dates["due_kh"]
+    st.session_state[due_key] = task_dates["due"]
+
+    # Hàng 1: checkbox | STT | Nội dung.
+    check_col, stt_col, content_col = st.columns(
+        [0.38, 0.72, 8.9], gap="small", vertical_alignment="top"
+    )
+    check_col.checkbox(
+        f"Chọn task {single_line(task.get('stt'), '-')}",
+        key=checkbox_key,
+        label_visibility="collapsed",
+        on_change=sync_task_selection,
+        args=(file_token, task_id, checkbox_key),
+    )
+    stt_col.markdown(f"**{single_line(task.get('stt'), '-')}**")
+    content_col.write(clean_text(task.get("content")) or "(Không có nội dung)")
+
+    # Hàng 2: Priority | SP | Số ngày cần thiết | Reporter | Assignee.
+    priority_col, story_col, duration_col, reporter_col, assignee_col = st.columns(
+        [1.15, 0.72, 1.15, 2.2, 2.2],
+        gap="small",
+        vertical_alignment="bottom",
+    )
+    priority_col.selectbox(
+        "Priority",
+        PRIORITY_OPTIONS,
+        key=priority_key,
+        on_change=sync_task_priority,
+        args=(file_token, task_id, priority_key),
+    )
+    story_col.selectbox(
+        "SP",
+        STORY_POINT_OPTIONS,
+        key=story_key,
+        on_change=sync_task_story_point,
+        args=(file_token, task_id, story_key),
+        help="Chỉ cho phép 1 / 2 / 3 / 5 / 8 / 13.",
+    )
+    duration_col.number_input(
+        "Số ngày cần thiết",
+        min_value=1,
+        step=1,
+        key=duration_key,
+        on_change=sync_task_duration_and_recalculate,
+        args=(
+            file_token,
+            task_id,
+            duration_key,
+            start_key,
+            due_kh_key,
+            due_key,
+        ),
+        help="Số ngày công, chỉ tính Thứ 2 đến Thứ 6.",
+    )
+    reporter_col.text_input(
+        "Reporter",
+        key=reporter_key,
+        on_change=sync_task_text,
+        args=(file_token, task_id, "reporter", reporter_key),
+    )
+    assignee_col.text_input(
+        "Assignee",
+        key=assignee_key,
+        on_change=sync_task_text,
+        args=(file_token, task_id, "assignee", assignee_key),
+    )
+
+    # Hàng 3: Start Date | Due Date KH | Due Date.
+    start_col, due_kh_col, due_col = st.columns(
+        [1, 1, 1], gap="small", vertical_alignment="bottom"
+    )
+    start_col.date_input(
+        "Start Date",
+        key=start_key,
+        on_change=sync_task_start_and_recalculate,
+        args=(file_token, task_id, start_key, due_kh_key, due_key),
+    )
+    due_kh_col.date_input(
+        "Due Date KH",
+        key=due_kh_key,
+        on_change=sync_task_manual_date,
+        args=(file_token, task_id, "due_kh", due_kh_key),
+        help="Tự tính = Due Date + 2 ngày lịch; nếu rơi T7/CN thì đẩy sang Thứ 2. Có thể sửa tay.",
+    )
+    due_col.date_input(
+        "Due Date",
+        key=due_key,
+        on_change=sync_task_manual_date,
+        args=(file_token, task_id, "due", due_key),
+        help="Tự tính theo Start Date + số ngày công. Có thể sửa tay.",
+    )
+
+    objective = clean_text(task.get("objective"))
+    if objective:
+        st.caption(f"Mục tiêu: {objective}")
+
+
+def render_parser_diagnostics(diagnostics: list[dict[str, Any]]) -> None:
+    rows = []
+    for item in diagnostics:
+        rows.append(
+            {
+                "Giai đoạn": item.get("sheet"),
+                "Sheet thực tế": item.get("actual_sheet"),
+                "Cách parse": item.get("method"),
+                "Header": item.get("header_row") or "-",
+                "Số task": item.get("task_count", 0),
+                "Mapping": ", ".join(
+                    f"{field}={column}"
+                    for field, column in item.get("mapping", {}).items()
+                ),
+                "Cảnh báo": "; ".join(item.get("warnings", [])),
+            }
+        )
+    st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
+
+
+def validate_project(project: ProjectInfo) -> list[str]:
+    errors: list[str] = []
+    if not clean_text(project.project_code):
+        errors.append("Chưa nhập Mã DA.")
+    if not clean_text(project.project_name):
+        errors.append("Chưa nhập Tên DA.")
+    if not clean_text(project.project_manager):
+        errors.append("Chưa nhập PM.")
+    if project.due_date < project.start_date:
+        errors.append("Due Date dự án phải lớn hơn hoặc bằng Start Date.")
+    return errors
+
+
+def build_gantt_dataframe(
+    *,
+    file_token: str,
+    selected_by_stage: OrderedDict[str, list[dict[str, Any]]],
+    project: ProjectInfo,
+    include_stage_in_label: bool,
+) -> pd.DataFrame:
+    """Tạo dữ liệu Gantt chỉ từ các task đã tick.
+
+    ``include_stage_in_label`` được giữ trong signature để không ảnh hưởng nơi gọi cũ,
+    nhưng nhãn trục Y luôn rút gọn theo yêu cầu: ``STT · Tên task``.
+    Giai đoạn vẫn được thể hiện bằng màu và hover.
+    """
+    rows: list[dict[str, Any]] = []
+    for stage, tasks in selected_by_stage.items():
+        for task in tasks:
+            task_id = clean_text(task.get("task_id"))
+            dates = task_dates_value(file_token, task_id, project)
+            stt = single_line(task.get("stt"), "-")
+            short_name = truncate_text(task.get("content"), 42)
+            y_label = f"{stt} · {short_name}"
+
+            rows.append(
+                {
+                    "Giai đoạn": stage,
+                    "STT": stt,
+                    "Task": y_label,
+                    # Dùng key riêng để tránh Plotly gộp hai task có cùng nhãn hiển thị.
+                    "Task Key": f"{task_id}||row={task.get('source_row', '')}",
+                    "Tên task": single_line(task.get("content"), "-"),
+                    "Start Date": dates["start"],
+                    # Plotly timeline dùng x_end dạng exclusive về mặt hiển thị;
+                    # +1 ngày giúp task 1 ngày vẫn có thanh nhìn thấy, hover vẫn ghi Due Date thật.
+                    "Bar End": dates["due"] + timedelta(days=1),
+                    "Due Date": format_jira_date(dates["due"]),
+                    "Due Date KH": format_jira_date(dates["due_kh"]),
+                    "SP": task_story_point_value(file_token, task_id),
+                    "Assignee": task_assignee_value(
+                        file_token, task_id, task, project
+                    ),
+                }
+            )
+    return pd.DataFrame(rows)
+
+
+def _gantt_stage_color_map(stages: Iterable[str]) -> dict[str, str]:
+    """Màu stage ổn định giữa Gantt tổng thể và Gantt giai đoạn."""
+    palette = px.colors.qualitative.Plotly
+    ordered_stages = list(OrderedDict.fromkeys([*EXPECTED_SHEETS, *list(stages)]))
+    return {
+        stage: palette[index % len(palette)]
+        for index, stage in enumerate(ordered_stages)
+    }
+
+
+def _gantt_time_axis(gantt_df: pd.DataFrame) -> tuple[pd.Timestamp, pd.Timestamp, pd.Timestamp]:
+    """Trả về range X và mốc tick NGÀY dùng chung cho header/body."""
+    range_start = gantt_df["Start Date"].min().normalize() - pd.Timedelta(days=1)
+    range_end = gantt_df["Bar End"].max().normalize() + pd.Timedelta(days=1)
+
+    # Tick mỗi ngày, neo đúng 00:00 của ngày đầu range để header/body luôn khớp cột.
+    tick0 = range_start.normalize()
+    return range_start, range_end, tick0
+
+
+def _add_gantt_weekend_bands(
+    fig: go.Figure,
+    range_start: pd.Timestamp,
+    range_end: pd.Timestamp,
+) -> None:
+    """Tô nền từng cột Thứ 7/CN trên toàn chiều cao vùng plot."""
+    day_cursor = range_start.normalize()
+    last_day = range_end.normalize()
+
+    while day_cursor < last_day:
+        if day_cursor.weekday() >= 5:  # 5 = Thứ 7, 6 = Chủ nhật
+            fig.add_shape(
+                type="rect",
+                x0=day_cursor,
+                x1=day_cursor + pd.Timedelta(days=1),
+                y0=0,
+                y1=1,
+                xref="x",
+                yref="paper",
+                fillcolor="rgba(128,128,128,0.13)",
+                line=dict(width=0),
+                layer="below",
+            )
+        day_cursor += pd.Timedelta(days=1)
+
+
+def render_gantt_chart(
+    *,
+    dataframe: pd.DataFrame,
+    chart_key: str,
+    use_stage_colors: bool,
+) -> None:
+    if dataframe.empty:
+        st.caption("Chưa chọn task")
+        return
+
+    gantt_df = dataframe.copy()
+    gantt_df["Start Date"] = pd.to_datetime(gantt_df["Start Date"])
+    gantt_df["Bar End"] = pd.to_datetime(gantt_df["Bar End"])
+
+    task_order = gantt_df["Task Key"].tolist()
+    task_labels = gantt_df["Task"].tolist()
+    range_start, range_end, tick0 = _gantt_time_axis(gantt_df)
+    stage_color_map = _gantt_stage_color_map(gantt_df["Giai đoạn"].tolist())
+
+    # Header và body dùng CHUNG range/tick để từng cột ngày thẳng tuyệt đối.
+    one_day_ms = 24 * 60 * 60 * 1000
+    xaxis_common = dict(
+        type="date",
+        range=[range_start, range_end],
+        tick0=tick0,
+        dtick=one_day_ms,
+        tickformat="%d/%m",
+        showgrid=True,
+        gridcolor="rgba(128,128,128,0.18)",
+        gridwidth=1,
+        fixedrange=True,
+        title=None,
+    )
+
+    # Giữ cùng margin trái/phải cho 2 figure để header ngày và bar không lệch nhau.
+    left_margin = 280
+    right_margin = 20
+
+    # -------------------- A. HEADER NGÀY: NẰM NGOÀI BODY SCROLL --------------------
+    header_fig = go.Figure()
+    header_fig.add_trace(
+        go.Scatter(
+            x=[range_start, range_end],
+            y=[0, 0],
+            mode="markers",
+            marker=dict(opacity=0),
+            hoverinfo="skip",
+            showlegend=False,
+        )
+    )
+    header_fig.update_xaxes(
+        **xaxis_common,
+        side="top",
+        showticklabels=True,
+        ticks="outside",
+        ticklen=3,
+        tickangle=-45,
+        tickfont=dict(size=9),
+        showline=True,
+        linewidth=1,
+        linecolor="rgba(128,128,128,0.35)",
+    )
+    header_fig.update_yaxes(visible=False, fixedrange=True)
+    header_fig.update_layout(
+        height=82,
+        margin=dict(l=left_margin, r=right_margin, t=48, b=0),
+        showlegend=False,
+        hovermode=False,
+        paper_bgcolor="rgba(0,0,0,0)",
+        plot_bgcolor="rgba(0,0,0,0)",
+    )
+
+    # Tô nền T7/CN trên header, cùng range X với body.
+    _add_gantt_weekend_bands(header_fig, range_start, range_end)
+
+    today_ts = pd.Timestamp(date.today())
+    if range_start <= today_ts <= range_end:
+        header_fig.add_vline(x=today_ts, line_dash="dash", line_width=1)
+        header_fig.add_annotation(
+            x=today_ts,
+            y=1,
+            xref="x",
+            yref="paper",
+            text="Hôm nay",
+            showarrow=False,
+            yshift=8,
+            font=dict(size=9),
+        )
+
+    st.plotly_chart(
+        header_fig,
+        use_container_width=True,
+        config={"displayModeBar": False, "scrollZoom": False},
+        key=f"{chart_key}::header",
+    )
+
+    # -------------------- B. BODY TASK: CUỘN DỌC --------------------
+    body_fig = px.timeline(
+        gantt_df,
+        x_start="Start Date",
+        x_end="Bar End",
+        y="Task Key",
+        color="Giai đoạn" if use_stage_colors else None,
+        color_discrete_map=stage_color_map if use_stage_colors else None,
+        custom_data=[
+            "Giai đoạn",
+            "Tên task",
+            "Due Date",
+            "Due Date KH",
+            "SP",
+            "Assignee",
+        ],
+    )
+
+    if not use_stage_colors:
+        stage_name = clean_text(gantt_df.iloc[0]["Giai đoạn"])
+        body_fig.update_traces(marker_color=stage_color_map.get(stage_name))
+
+    body_fig.update_traces(
+        # Row ~18 px; bar chiếm gần hết band nhưng vẫn có khe nhỏ giữa 2 task.
+        width=0.76,
+        hovertemplate=(
+            "<b>%{customdata[1]}</b><br>"
+            "Giai đoạn: %{customdata[0]}<br>"
+            "Due Date: %{customdata[2]}<br>"
+            "Due Date KH: %{customdata[3]}<br>"
+            "SP: %{customdata[4]}<br>"
+            "Assignee: %{customdata[5]}<extra></extra>"
+        ),
+    )
+
+    body_fig.update_xaxes(
+        **xaxis_common,
+        showticklabels=False,
+        ticks="",
+        showline=False,
+        zeroline=False,
+    )
+    body_fig.update_yaxes(
+        title=None,
+        autorange="reversed",
+        categoryorder="array",
+        categoryarray=task_order,
+        tickmode="array",
+        tickvals=task_order,
+        ticktext=task_labels,
+        tickfont=dict(size=10),
+        automargin=True,
+        fixedrange=True,
+    )
+
+    # Tô nền T7/CN trên toàn body; bar nằm trên shape nên vẫn hiển thị bình thường.
+    _add_gantt_weekend_bands(body_fig, range_start, range_end)
+
+    if range_start <= today_ts <= range_end:
+        body_fig.add_vline(x=today_ts, line_dash="dash", line_width=1)
+
+    # Thu hẹp mạnh: khoảng 18 px / task + 20 px đệm tổng.
+    natural_body_height = max(54, 18 * len(gantt_df) + 20)
+    body_fig.update_layout(
+        height=natural_body_height,
+        margin=dict(l=left_margin, r=right_margin, t=2, b=4),
+        bargap=0.04,
+        bargroupgap=0.0,
+        hovermode="closest",
+        showlegend=False,
+        paper_bgcolor="rgba(0,0,0,0)",
+        plot_bgcolor="rgba(0,0,0,0)",
+    )
+
+    body_plot_kwargs = {
+        "use_container_width": True,
+        "config": {"displayModeBar": False, "scrollZoom": False},
+        "key": f"{chart_key}::body",
+    }
+
+    # Header ở ngoài container nên luôn nhìn thấy khi cuộn dọc phần task.
+    if natural_body_height > 420 and CONTAINER_HEIGHT_SUPPORTED:
+        with st.container(height=420, border=False):
+            st.plotly_chart(body_fig, **body_plot_kwargs)
+    else:
+        st.plotly_chart(body_fig, **body_plot_kwargs)
+
+
+def render_gantt_section(
+    *,
+    file_token: str,
+    tasks_by_stage: OrderedDict[str, list[dict[str, Any]]],
+    selected_stage: str,
+    project: ProjectInfo,
+) -> None:
+    st.markdown("### Tiến độ Gantt")
+    tab_all, tab_stage = st.tabs(["Gantt tổng thể", "Gantt giai đoạn đang chọn"])
+
+    with tab_all:
+        selected_all: OrderedDict[str, list[dict[str, Any]]] = OrderedDict()
+        for stage, tasks in tasks_by_stage.items():
+            chosen = selected_tasks_for_stage(file_token, tasks)
+            if chosen:
+                selected_all[stage] = chosen
+
+        if not selected_all:
+            st.caption("Chưa chọn task")
+        else:
+            st.caption(
+                "Chỉ hiển thị task đã tick; màu bar theo giai đoạn, hover để xem chi tiết."
+            )
+            gantt_all = build_gantt_dataframe(
+                file_token=file_token,
+                selected_by_stage=selected_all,
+                project=project,
+                include_stage_in_label=True,
+            )
+            render_gantt_chart(
+                dataframe=gantt_all,
+                chart_key=f"gantt_all::{file_token}",
+                use_stage_colors=True,
+            )
+
+    with tab_stage:
+        stage_tasks = selected_tasks_for_stage(
+            file_token, tasks_by_stage.get(selected_stage, [])
+        )
+        if not stage_tasks:
+            st.caption("Chưa chọn task")
+        else:
+            stage_selected: OrderedDict[str, list[dict[str, Any]]] = OrderedDict(
+                [(selected_stage, stage_tasks)]
+            )
+            st.caption(f"{selected_stage} · {len(stage_tasks)} task đã tick")
+            gantt_stage = build_gantt_dataframe(
+                file_token=file_token,
+                selected_by_stage=stage_selected,
+                project=project,
+                include_stage_in_label=False,
+            )
+            render_gantt_chart(
+                dataframe=gantt_stage,
+                chart_key=f"gantt_stage::{file_token}::{slugify(selected_stage)}",
+                use_stage_colors=False,
+            )
+
+
+# ============================================================
+# 9. WORKFLOW FRAGMENT: GANTT, CHỌN TASK, PREVIEW VÀ XUẤT
+# ============================================================
+
+
+@fragment
+def render_workflow(
+    *,
+    file_token: str,
+    tasks_by_stage: OrderedDict[str, list[dict[str, Any]]],
+    project: ProjectInfo,
+) -> None:
+    stages_with_tasks = [stage for stage, tasks in tasks_by_stage.items() if tasks]
+    stage_selector_key = f"stage_selector::{file_token}"
+
+    if st.session_state.get(stage_selector_key) not in stages_with_tasks:
+        st.session_state[stage_selector_key] = stages_with_tasks[0]
+    selected_stage = st.session_state[stage_selector_key]
+
+    # Theo yêu cầu: 2 bảng Gantt nằm TRÊN Bước 1.
+    render_gantt_section(
+        file_token=file_token,
+        tasks_by_stage=tasks_by_stage,
+        selected_stage=selected_stage,
+        project=project,
+    )
+
+    st.divider()
+    st.markdown("### Bước 1. Chọn giai đoạn")
+    selected_stage = st.selectbox(
+        "Giai đoạn",
+        stages_with_tasks,
+        key=stage_selector_key,
+        format_func=lambda stage: f"{stage}  ·  {len(tasks_by_stage[stage])} task",
+    )
+
+    all_selected = get_selected_ids(file_token)
+    selected_stage_count = sum(
+        1
+        for tasks in tasks_by_stage.values()
+        if any(task["task_id"] in all_selected for task in tasks)
+    )
+    st.caption(
+        f"Tổng đã tick: {len(all_selected)} task trong {selected_stage_count} giai đoạn. "
+        "Đổi giai đoạn không làm mất lựa chọn hoặc dữ liệu đã chỉnh."
+    )
+
+    st.divider()
+    st.markdown("### Bước 2. Chọn task + chỉnh nhanh")
+
+    stage_tasks = tasks_by_stage[selected_stage]
+    selected_current = selected_tasks_for_stage(file_token, stage_tasks)
+
+    select_col, clear_col, search_col, count_col = st.columns(
+        [1.15, 1.15, 3.8, 1.35], gap="small", vertical_alignment="bottom"
+    )
+    select_col.button(
+        "Chọn tất cả",
+        key=f"select_all::{file_token}::{slugify(selected_stage)}",
+        on_click=set_stage_selection,
+        args=(file_token, stage_tasks, True),
+        use_container_width=True,
+    )
+    clear_col.button(
+        "Bỏ chọn",
+        key=f"clear_all::{file_token}::{slugify(selected_stage)}",
+        on_click=set_stage_selection,
+        args=(file_token, stage_tasks, False),
+        use_container_width=True,
+    )
+    search_text = search_col.text_input(
+        "Tìm task",
+        key=f"task_search::{file_token}::{slugify(selected_stage)}",
+        placeholder="Tìm theo nội dung, nhóm, mục tiêu hoặc PIC...",
+        label_visibility="collapsed",
+    )
+    count_col.markdown(
+        f'<span class="karofi-selection-count">{len(selected_current)}/{len(stage_tasks)} đã chọn</span>',
+        unsafe_allow_html=True,
+    )
+
+    # ---------- Thanh gán nhanh: chỉ áp dụng task tick ở stage hiện tại ----------
+    st.markdown("#### Gán nhanh task đã tick trong giai đoạn này")
+    stage_slug = slugify(selected_stage)
+    bulk_start_key = f"bulk_start::{file_token}::{stage_slug}"
+    bulk_duration_key = f"bulk_duration::{file_token}::{stage_slug}"
+    bulk_priority_key = f"bulk_priority::{file_token}::{stage_slug}"
+    bulk_story_key = f"bulk_story_point::{file_token}::{stage_slug}"
+    bulk_reporter_key = f"bulk_reporter::{file_token}::{stage_slug}"
+    bulk_assignee_key = f"bulk_assignee::{file_token}::{stage_slug}"
+
+    defaults = {
+        bulk_start_key: project.start_date,
+        bulk_duration_key: DEFAULT_DURATION_DAYS,
+        bulk_priority_key: DEFAULT_TASK_PRIORITY,
+        bulk_story_key: DEFAULT_STORY_POINT,
+        bulk_reporter_key: clean_text(project.reporter)
+        or clean_text(project.project_manager),
+        bulk_assignee_key: clean_text(project.project_manager),
+    }
+    for key, value in defaults.items():
+        if key not in st.session_state:
+            st.session_state[key] = value
+
+    bulk_start_col, bulk_duration_col, bulk_date_button_col = st.columns(
+        [1.5, 1.15, 3.1], gap="small", vertical_alignment="bottom"
+    )
+    bulk_start_col.date_input("Start Date", key=bulk_start_key)
+    bulk_duration_col.number_input(
+        "Số ngày cần thiết",
+        min_value=1,
+        step=1,
+        key=bulk_duration_key,
+    )
+    bulk_date_button_col.button(
+        "Gán Start + Số ngày và tự tính Due",
+        key=f"bulk_assign_dates::{file_token}::{stage_slug}",
+        on_click=assign_start_duration_to_selected_stage,
+        args=(
+            file_token,
+            selected_stage,
+            stage_tasks,
+            bulk_start_key,
+            bulk_duration_key,
+        ),
+        use_container_width=True,
+    )
+
+    bulk_priority_col, bulk_priority_button_col, bulk_story_col, bulk_story_button_col = st.columns(
+        [1.25, 2.0, 0.9, 2.0], gap="small", vertical_alignment="bottom"
+    )
+    bulk_priority_col.selectbox("Priority", PRIORITY_OPTIONS, key=bulk_priority_key)
+    bulk_priority_button_col.button(
+        "Gán Priority",
+        key=f"bulk_assign_priority::{file_token}::{stage_slug}",
+        on_click=assign_priority_to_selected_stage,
+        args=(file_token, selected_stage, stage_tasks, bulk_priority_key),
+        use_container_width=True,
+    )
+    bulk_story_col.selectbox("SP", STORY_POINT_OPTIONS, key=bulk_story_key)
+    bulk_story_button_col.button(
+        "Gán SP",
+        key=f"bulk_assign_sp::{file_token}::{stage_slug}",
+        on_click=assign_story_point_to_selected_stage,
+        args=(file_token, selected_stage, stage_tasks, bulk_story_key),
+        use_container_width=True,
+    )
+
+    bulk_reporter_col, bulk_assignee_col, bulk_people_button_col = st.columns(
+        [2.1, 2.1, 2.0], gap="small", vertical_alignment="bottom"
+    )
+    bulk_reporter_col.text_input("Reporter", key=bulk_reporter_key)
+    bulk_assignee_col.text_input("Assignee", key=bulk_assignee_key)
+    bulk_people_button_col.button(
+        "Gán Reporter / Assignee",
+        key=f"bulk_assign_people::{file_token}::{stage_slug}",
+        on_click=assign_people_to_selected_stage,
+        args=(
+            file_token,
+            selected_stage,
+            stage_tasks,
+            bulk_reporter_key,
+            bulk_assignee_key,
+        ),
+        use_container_width=True,
+    )
+
+    feedback = clean_text(
+        st.session_state.get(bulk_feedback_key(file_token, selected_stage))
+    )
+    if feedback:
+        st.caption(feedback)
+
+    search_norm = normalize_text(search_text)
+    grouped = group_tasks(stage_tasks)
+    visible_total = 0
+
+    for group_index, (group_name, group_items) in enumerate(grouped.items()):
+        visible_items = [
+            task for task in group_items if task_matches_search(task, search_norm)
+        ]
+        if not visible_items:
+            continue
+
+        visible_total += len(visible_items)
+        selected_group_count = len(
+            selected_tasks_for_stage(file_token, group_items)
+        )
+        label = single_line(group_name, "Khác")
+
+        def render_group_body(
+            items: list[dict[str, Any]] = visible_items,
+            all_items: list[dict[str, Any]] = group_items,
+            selected_count: int = selected_group_count,
+        ) -> None:
+            detail = f"Đã chọn {selected_count}/{len(all_items)} task"
+            if len(items) != len(all_items):
+                detail += f"  ·  Đang hiển thị {len(items)}/{len(all_items)}"
+            st.caption(detail)
+
+            for item_index, task in enumerate(items):
+                render_task_row(file_token, task, project)
+                if item_index < len(items) - 1:
+                    st.divider()
+
+        render_stateful_expander(
+            file_token=file_token,
+            stage=selected_stage,
+            group_name=group_name,
+            label=label,
+            default_open=(group_index == 0),
+            force_open=bool(search_norm),
+            body=render_group_body,
+        )
+
+    if search_norm:
+        if visible_total:
+            st.caption(f"Kết quả tìm kiếm: {visible_total}/{len(stage_tasks)} task.")
+        else:
+            st.info("Không tìm thấy task phù hợp. Các task đã tick vẫn được giữ nguyên.")
+
+    st.divider()
+    st.markdown("### Bước 3. Preview Jira")
+
+    export_scope = st.radio(
+        "Phạm vi xuất",
+        [EXPORT_SCOPE_CURRENT, EXPORT_SCOPE_ALL],
+        key=f"export_scope::{file_token}",
+        horizontal=True,
+    )
+
+    selected_by_stage = collect_selected_tasks_for_export(
+        file_token=file_token,
+        tasks_by_stage=tasks_by_stage,
+        selected_stage=selected_stage,
+        export_scope=export_scope,
+    )
+    selected_total = sum(len(tasks) for tasks in selected_by_stage.values())
+
+    jira_rows = build_jira_rows(
+        selected_tasks_by_stage=selected_by_stage,
+        project=project,
+        priority_by_task_id=get_priority_store(file_token),
+        story_point_by_task_id=get_story_point_store(file_token),
+        dates_by_task_id=get_dates_store(file_token),
+        reporter_by_task_id=get_reporter_store(file_token),
+        assignee_by_task_id=get_assignee_store(file_token),
+    )
+    export_df = pd.DataFrame(jira_rows, columns=JIRA_COLUMNS)
+    preview_df = build_preview_dataframe(export_df)
+    epic_count = len(selected_by_stage)
+    task_count = selected_total
+
+    def render_preview_body() -> None:
+        if selected_total == 0:
+            st.info("Chưa có task trong phạm vi xuất đã chọn.")
+            return
+
+        st.caption(
+            f"Sẽ xuất {epic_count} Epic + {task_count} Task = {len(export_df)} dòng. "
+            "Preview dùng đúng 17 cột và chính dữ liệu sẽ ghi vào file Excel tải về."
+        )
+        st.dataframe(
+            preview_df,
+            use_container_width=True,
+            hide_index=True,
+            height=min(560, 38 + 35 * max(1, len(preview_df))),
+        )
+
+    render_stateful_expander(
+        file_token=file_token,
+        stage="EXPORT",
+        group_name="PREVIEW",
+        label="Xem trước Jira",
+        default_open=True,
+        force_open=False,
+        body=render_preview_body,
+    )
+
+    st.markdown("### Bước 4. Xuất Excel Jira")
+    project_errors = validate_project(project)
+    if selected_total == 0:
+        st.warning("Hãy tick ít nhất một task trong phạm vi xuất.")
+    for error in project_errors:
+        st.warning(error)
+
+    can_export = selected_total > 0 and not project_errors
+    if can_export:
+        excel_bytes = build_excel_bytes(export_df)
+        scope_suffix = (
+            selected_stage if export_scope == EXPORT_SCOPE_CURRENT else "multi_stage"
+        )
+        output_name = safe_file_name(
+            f"jira_import_{project.project_code}_{scope_suffix}"
+        ) + ".xlsx"
+        st.download_button(
+            "Xuất Excel import Jira",
+            data=excel_bytes,
+            file_name=output_name,
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            type="primary",
+            use_container_width=True,
+            key=f"download::{file_token}::{slugify(export_scope)}::{slugify(selected_stage)}",
+        )
+    else:
+        st.button(
+            "Xuất Excel import Jira",
+            type="primary",
+            use_container_width=True,
+            disabled=True,
+            key=f"download_disabled::{file_token}",
+        )
+
+
+# ============================================================
+# 10. MAIN
+# ============================================================
+
+
+def main() -> None:
+    st.set_page_config(
+        page_title="Công cụ chọn task R&D",
+        page_icon="🧰",
+        layout="wide",
+        initial_sidebar_state="expanded",
+    )
+    inject_custom_css()
+
+    file_bytes, source_name, project = render_sidebar()
+    render_brand_header()
+
+    if file_bytes is None:
+        st.error(
+            "Chưa có file nguồn. Hãy upload Excel ở sidebar hoặc đặt jira_template.xlsx cạnh app.py."
+        )
+        st.stop()
+
+    file_token = hashlib.sha1(file_bytes).hexdigest()[:12]
+
+    try:
+        with st.spinner("Đang đọc workbook..."):
+            parsed = parse_workbook_bytes(file_bytes)
+    except Exception as exc:
+        st.error(f"Không đọc được file {source_name}: {exc}")
+        st.stop()
+
+    tasks_by_stage: OrderedDict[str, list[dict[str, Any]]] = parsed[
+        "tasks_by_stage"
+    ]
+    initialize_selection(file_token, tasks_by_stage)
+    initialize_task_settings(file_token, tasks_by_stage, project)
+
+    total_tasks = sum(len(tasks) for tasks in tasks_by_stage.values())
+    stages_with_tasks = [stage for stage, tasks in tasks_by_stage.items() if tasks]
+
+    st.caption(
+        f"Nguồn: {source_name}  ·  {len(stages_with_tasks)} giai đoạn có task  ·  {total_tasks} task"
+    )
+    if parsed["missing_sheets"]:
+        st.warning("Thiếu sheet chuẩn: " + ", ".join(parsed["missing_sheets"]))
+
+    if not stages_with_tasks:
+        st.error("Không parse được task nào từ workbook.")
+        with st.expander("Chẩn đoán dữ liệu", expanded=True):
+            render_parser_diagnostics(parsed["diagnostics"])
+        st.stop()
+
+    render_workflow(
+        file_token=file_token,
+        tasks_by_stage=tasks_by_stage,
+        project=project,
+    )
+
+    st.divider()
+    with st.expander("Chẩn đoán dữ liệu", expanded=False):
+        render_parser_diagnostics(parsed["diagnostics"])
+        st.caption(
+            "Nếu một sheet có bố cục đặc biệt, khai báo SHEET_COLUMN_OVERRIDES ở đầu file."
+        )
+
+
+if __name__ == "__main__":
+    main()
+
+
+# ============================================================
+# GHI CHÚ RULE NGÀY
+# - add_working_days(): chỉ đếm Thứ 2 -> Thứ 6, tính Start là ngày công thứ 1 nếu hợp lệ.
+# - Start rơi T7/CN: next_monday_if_weekend() đẩy Start hiệu dụng sang Thứ 2 gần nhất.
+# - Due Date KH = Due Date + 2 ngày lịch; nếu rơi T7/CN thì đẩy sang Thứ 2 tuần sau.
+# - User có thể sửa tay Due Date / Due Date KH; chỉ khi đổi Start Date hoặc Số ngày cần thiết mới tự tính lại và ghi đè.
